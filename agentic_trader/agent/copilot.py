@@ -286,6 +286,11 @@ def _frame_attr(data: Any, frame_name: str, key: str) -> Any:
     return getattr(getattr(data, frame_name, None), "attrs", {}).get(key)
 
 
+def _bars_unavailable(data: Any) -> bool:
+    """True when a bar read for this dataset failed (a daily or hourly frame carries the marker)."""
+    return bool(_frame_attr(data, "daily", BARS_UNAVAILABLE_ATTR) or _frame_attr(data, "hourly", BARS_UNAVAILABLE_ATTR))
+
+
 class ScanBusyError(RuntimeError):
     """A bounded wait for the scan lock expired: another scan is still running."""
 
@@ -359,9 +364,9 @@ class TradingCopilot:
             # One dedicated, scan-sized read-capacity pool, owned by the copilot for its
             # lifetime; MarketDataFetcher never constructs its own (that would leak a
             # ThreadPoolExecutor per ad hoc fetcher construction elsewhere, e.g. backtests).
-            # Headroom over scan_concurrency: the primary leg can hold every scan slot
-            # for its full timeout while the fallback leg and the one-minute position
-            # monitor still need slots of their own.
+            # Headroom over scan_concurrency: bar reads can hold every scan slot for their
+            # full deadline while price reads (which still cascade) and the one-minute
+            # position monitor still need slots of their own.
             self._scan_read_executor = BoundedReadExecutor(
                 workers=2 * config.market_data.scan_concurrency + DEFAULT_READ_WORKERS
             )
@@ -1363,6 +1368,9 @@ class TradingCopilot:
                     extra={"event": "coverage_gate_error"},
                 )
                 excluded, coverage_note = set(), "Coverage gate skipped: gate raised an exception"
+            # A failed bar read is a fetch failure, counted once by the per-contract loop: its
+            # empty frame is not a coverage finding.
+            excluded = {c for c in excluded if not _bars_unavailable(datasets.get(c))}
             summary["coverage_excluded"] = sorted(excluded)
             summary["coverage_note"] = coverage_note
             if coverage_note:
@@ -1445,9 +1453,7 @@ class TradingCopilot:
                         await self.alpha_shadow.observe(alpha_snapshot, data, as_of=observed_as_of)
 
                     # The hourly frame, not the 4h one: resampling an empty frame drops its attrs.
-                    if _frame_attr(data, "daily", BARS_UNAVAILABLE_ATTR) or _frame_attr(
-                        data, "hourly", BARS_UNAVAILABLE_ATTR
-                    ):
+                    if _bars_unavailable(data):
                         funnel.fetch_failed += 1
                         summary["fetch_failed"].append(contract)
                         logger.warning(
@@ -2911,6 +2917,13 @@ class TradingCopilot:
             data = datasets.get(entry.symbol)
             if isinstance(data, BaseException) or data is None:
                 excluded[entry.symbol] = "fetch_failed"
+            elif _bars_unavailable(data):
+                excluded[entry.symbol] = "fetch_failed"
+                logger.warning(
+                    "Bars unavailable for %s; counted as fetch_failed",
+                    entry.symbol,
+                    extra={"event": "scan_bars_unavailable", "contract": entry.symbol},
+                )
             elif entry.symbol in coverage_excluded:
                 excluded[entry.symbol] = "coverage"
             else:

@@ -33,11 +33,13 @@ from tests.agent.test_dynamic_universe_scan import (  # noqa: F401  (dailies/dyn
     daily_frame,
     dynamic_desk,
     ranked_events,
+    suggestion_scan,
 )
 from tests.agent.test_scan_budget import (  # noqa: F401  (budget_desk is a fixture)
     budget_desk,
     candidate,
     evaluation,
+    frame,
     instrument,
 )
 from tests.agent.test_scan_drift import drift_desk  # noqa: F401  (a fixture)
@@ -434,7 +436,7 @@ async def test_drift_refusals_keep_their_text(drift_desk, temp_db, monkeypatch, 
 # --- observed bar sources and unavailable reads ----------------------------------------------
 
 
-def tagged_fetch(desk, *, daily_feed=None, hourly_feed=None, unavailable_hourly=(), only=None):
+def tagged_fetch(desk, *, daily_feed=None, hourly_feed=None, unavailable_hourly=(), unavailable_daily=(), only=None):
     """Wrap the desk's fetch double so its frames carry the provider's ``feed``/unavailable attrs."""
     original = desk.data_fetcher.fetch_data.side_effect
 
@@ -448,6 +450,9 @@ def tagged_fetch(desk, *, daily_feed=None, hourly_feed=None, unavailable_hourly=
         if contract in unavailable_hourly:
             hourly = pd.DataFrame()
             hourly.attrs[BARS_UNAVAILABLE_ATTR] = True
+        if contract in unavailable_daily:
+            daily = pd.DataFrame()
+            daily.attrs[BARS_UNAVAILABLE_ATTR] = True
         return SimpleNamespace(
             contract=contract, daily=daily, four_hour=data.four_hour, hourly=hourly, fifteen_minute=pd.DataFrame()
         )
@@ -455,16 +460,59 @@ def tagged_fetch(desk, *, daily_feed=None, hourly_feed=None, unavailable_hourly=
     desk.data_fetcher.fetch_data.side_effect = fetch
 
 
-async def test_a_contract_whose_hourly_bars_are_unavailable_counts_fetch_failed(budget_desk, temp_db):  # noqa: F811
-    tagged_fetch(budget_desk, unavailable_hourly={"BBB"})
+def empty_hourly_is_excluded(datasets, **kwargs):
+    """The real coverage gate's effect on an empty hourly frame: no active bars, so excluded."""
+    return {s for s in kwargs["equities"] if getattr(datasets.get(s), "hourly", pd.DataFrame()).empty}, None
+
+
+@pytest.mark.parametrize("kind", ["hourly", "daily"])
+async def test_a_contract_whose_bars_are_unavailable_counts_fetch_failed(budget_desk, temp_db, monkeypatch, kind):  # noqa: F811
+    monkeypatch.setattr(copilot_module, "coverage_exclusions", empty_hourly_is_excluded)
+    tagged_fetch(budget_desk, **{f"unavailable_{kind}": {"BBB"}})
 
     await suggestion(budget_desk)
 
     [event] = await ranked_events(temp_db)
     f = event["payload"]["funnel"]
-    assert f["fetch_failed"] == 1 and f["insufficient"] == 0
+    assert f["fetch_failed"] == 1 and f["insufficient"] == 0 and f["coverage_excluded"] == 0
     assert budget_desk.last_scan_summary["fetch_failed"] == ["BBB"]
+    # Counted once: a failed read is not also a coverage exclusion (digest and journal agree).
+    assert budget_desk.last_scan_summary["coverage_excluded"] == []
     assert "BBB" not in {c["contract"] for c in event["payload"]["candidates"]}
+
+
+@pytest.mark.parametrize("kind", ["hourly", "daily"])
+async def test_a_dynamic_name_whose_bars_are_unavailable_is_excluded_as_fetch_failed(
+    dynamic_desk,  # noqa: F811
+    dailies,  # noqa: F811
+    temp_db,
+    monkeypatch,
+    caplog,
+    kind,
+):
+    monkeypatch.setattr(copilot_module, "coverage_exclusions", empty_hourly_is_excluded)
+    marker = pd.DataFrame()
+    marker.attrs[BARS_UNAVAILABLE_ATTR] = True
+
+    def fetch(contract, ticker, include_fifteen_min=True):
+        bad = contract == "NEWA"
+        return SimpleNamespace(
+            contract=contract,
+            daily=marker if bad and kind == "daily" else dailies[contract],
+            four_hour=pd.DataFrame() if bad else frame(),
+            hourly=marker if bad and kind == "hourly" else frame(),
+        )
+
+    dynamic_desk.data_fetcher.fetch_data.side_effect = fetch
+    with caplog.at_level("WARNING"):
+        await suggestion_scan(dynamic_desk)
+
+    assert dynamic_desk.last_scan_summary["dynamic"]["excluded"]["NEWA"] == "fetch_failed"
+    assert dynamic_desk.last_scan_summary["coverage_excluded"] == []
+    [event] = await ranked_events(temp_db)
+    assert event["payload"]["funnel"]["dynamic_excluded"] == 1
+    records = [r for r in caplog.records if getattr(r, "event", None) == "scan_bars_unavailable"]
+    assert [r.contract for r in records] == ["NEWA"]
 
 
 async def test_every_journaled_candidate_records_its_bar_feeds(budget_desk, temp_db):  # noqa: F811

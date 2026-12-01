@@ -462,7 +462,7 @@ market_data:
   retry_backoff_factor: 0.5
   scan_concurrency: 8
   max_requests_per_minute: 150 # Alpaca data HTTP requests per minute (pages and retries count; Alpaca allows 200)
-  bar_read_deadline_seconds: 30.0 # whole bar-read deadline: covers pacing and alpaca-py's 3 s rate-limit waits
+  bar_read_deadline_seconds: 30.0 # per bar-read attempt (retries get a fresh one): covers pacing and alpaca-py's 3 s rate-limit waits
   # 2026-11-07: IEX bars hid ~2/3 of setups; see docs/native-supply-2026-11-07.md. Scan bars, and every reader
   # in their units (dynamic universe, card labellers, doctor probe), read SIP with each request ending
   # sip_delay_minutes back (the free plan refuses a SIP end under 15 minutes old). Broker quotes stay real-time

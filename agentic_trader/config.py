@@ -1079,7 +1079,8 @@ class MarketDataConfig(BaseModel):
     scan_concurrency: int = Field(default=8, ge=1, le=32)
     # Alpaca data HTTP requests per minute for the scan fetcher; every page and retry counts.
     max_requests_per_minute: int = Field(default=150, ge=1, le=1000)
-    # Whole-read deadline for one bar read (pacing, pages and alpaca-py's rate-limit waits included);
+    # Deadline for one bar-read attempt (pacing, pages and alpaca-py's rate-limit waits included; a
+    # non-deadline failure replays up to max_retries, each attempt with a fresh deadline);
     # `timeout_seconds` stays the per-request socket timeout and must fit inside it.
     bar_read_deadline_seconds: float = Field(default=30.0, gt=0, le=120, allow_inf_nan=False)
     # Scan bars: the scan fetcher and every reader in its units (the dynamic universe, the card labellers, the

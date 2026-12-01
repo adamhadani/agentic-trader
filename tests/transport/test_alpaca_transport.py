@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import pytest
 import requests
 from alpaca.common.exceptions import APIError, RetryException
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import AssetStatus
 
 from agentic_trader.transport.alpaca import BoundedStockDataClient, BoundedTradingClient
@@ -248,3 +251,52 @@ def test_an_unpaced_client_still_works(monkeypatch):
 
     assert client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3) == {"ok": True}
     assert client.pacer is None
+
+
+def test_every_page_of_a_paginated_bar_read_takes_a_token(monkeypatch):
+    # Pins per-page pacing against SDK changes: get_stock_bars follows next_page_token itself.
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    pages = [
+        {"bars": {"SPY": []}, "next_page_token": "page-2"},
+        {"bars": {"SPY": []}, "next_page_token": None},
+    ]
+    served: list[dict] = []
+
+    def fake_parent(self, method, url, opts, retry):
+        served.append(opts.get("params", {}))
+        return pages[len(served) - 1]
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+
+    client.get_stock_bars(StockBarsRequest(symbol_or_symbols="SPY", timeframe=TimeFrame.Day))
+
+    assert len(served) == 2
+    assert pacer.calls == 2
+
+
+def test_page_evidence_is_timestamped_after_the_pacer_wait(monkeypatch):
+    # `requested_at` is the HTTP request's start, not the moment the read queued for a token.
+    class SlowPacer:
+        def acquire(self) -> None:
+            time.sleep(0.3)
+
+    for connection_retry in (False, True):
+        client = BoundedStockDataClient(
+            FAKE_KEY, FAKE_SECRET, url_override=FAKE_BASE_URL, request_timeout=1.0, pacer=SlowPacer()
+        )
+        attempts: list[int] = []
+
+        def fake_parent(self, method, url, opts, retry, attempts=attempts, connection_retry=connection_retry):
+            attempts.append(1)
+            if connection_retry and len(attempts) == 1:
+                raise requests.exceptions.ConnectionError("reset")
+            return {"ok": True}
+
+        monkeypatch.setattr(_DATA_PARENT, fake_parent)
+        pages = []
+        with client.observe_responses(pages.append):
+            client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3)
+
+        [page] = pages
+        assert (page.received_at - page.requested_at).total_seconds() < 0.2

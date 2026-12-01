@@ -181,10 +181,11 @@ keys, frozen migrations, mathematical identities and explicit test examples inta
    2026-11-07, [native supply](docs/native-supply-2026-11-07.md)): the scan fetcher, `build_bar_source`
    without an explicit feed, the dynamic-universe `feed` label and reference match, the `card_stats` feed
    and the `doctor` probe all read `MarketDataConfig.bars_feed` with every request end clamped
-   `sip_delay_minutes` (16, floor 16) back, so no SIP request is recent enough to 403, a bar read uses exactly one source (a failed Alpaca read is
-   `fetch_failed`, never a yfinance frame) and is paced per HTTP request at `market_data.max_requests_per_minute`
-   ([scan bar source](docs/scan-bar-source-2026-12-01.md)), while broker quotes stay real-time IEX (`alpaca_data_feed`, which `doctor` probes beside the
-   delayed SIP bars) and `ALPACA_DATA_FEED` never moves `sip_delayed` scan bars. Registry alphas judge a
+   `sip_delay_minutes` (16, floor 16) back, so no SIP request is recent enough to 403. A bar read uses exactly
+   one source (a failed Alpaca read is `fetch_failed`, never a yfinance frame) and is paced per HTTP request at
+   `market_data.max_requests_per_minute` ([scan bar source](docs/scan-bar-source-2026-12-01.md)). Broker quotes
+   stay real-time IEX (`alpaca_data_feed`, which `doctor` probes beside the delayed SIP bars) and
+   `ALPACA_DATA_FEED` never moves `sip_delayed` scan bars. Registry alphas judge a
    fixed-clock bar complete only at or before receipt − delay, and every `scan_candidates_ranked` event
    records `bars: {feed, end_delay_minutes}` and, per candidate, `bars_feed`.
    A missing macro decision input is `MacroStressLevel.UNKNOWN` at `regime.unknown_risk_multiplier`

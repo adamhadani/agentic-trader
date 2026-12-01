@@ -17,6 +17,7 @@ from agentic_trader.data.providers import (
     YFinanceDataProvider,
 )
 from agentic_trader.resilience.fallback import RetryPolicy
+from agentic_trader.resilience.reads import BoundedReadExecutor
 
 
 @pytest.fixture
@@ -181,24 +182,36 @@ def test_a_bar_read_past_its_deadline_is_marked_unavailable():
 
 
 def test_bars_use_the_bar_policy_and_prices_keep_theirs():
+    # Both primary reads outlast the price deadline (0.3 s) and fit inside the bar deadline (5 s):
+    # bars wait for the primary, while a price that overran falls back to the next provider.
     def slow_bars(*args, **kwargs):
-        time.sleep(0.2)
+        time.sleep(0.8)
         return _frame()
+
+    def slow_price(*args, **kwargs):
+        time.sleep(0.8)
+        return 99.0
 
     mock_alpaca = _mock_provider("alpaca")
     mock_alpaca.fetch_bars.side_effect = slow_bars
-    mock_alpaca.fetch_latest_price.side_effect = RuntimeError("down")
+    mock_alpaca.fetch_latest_price.side_effect = slow_price
     mock_yf = _mock_provider("yfinance")
     mock_yf.fetch_latest_price.return_value = 101.0
 
-    composite = CompositeMarketDataProvider(
-        providers=[mock_alpaca, mock_yf],
-        retry_policy=RetryPolicy(max_retries=0, timeout_seconds=0.05),
-        bar_retry_policy=RetryPolicy(max_retries=0, timeout_seconds=1.0),
-    )
+    pool = BoundedReadExecutor(workers=4)  # dedicated: the shared pool's load never moves the margins
+    try:
+        composite = CompositeMarketDataProvider(
+            providers=[mock_alpaca, mock_yf],
+            retry_policy=RetryPolicy(max_retries=0, timeout_seconds=0.3),
+            bar_retry_policy=RetryPolicy(max_retries=0, timeout_seconds=5.0),
+            read_executor=pool,
+        )
 
-    assert not composite.fetch_bars("SPY", "1d").empty
-    assert composite.fetch_latest_price("SPY") == 101.0  # latest price still falls back
+        bars = composite.fetch_bars("SPY", "1d")
+        assert not bars.empty and not bars.attrs.get(BARS_UNAVAILABLE_ATTR)
+        assert composite.fetch_latest_price("SPY") == 101.0  # the price deadline, not the bar one, applied
+    finally:
+        pool.shutdown()
 
 
 def test_alpaca_does_not_claim_index_or_fx_symbols():

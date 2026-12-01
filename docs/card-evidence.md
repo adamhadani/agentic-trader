@@ -824,8 +824,10 @@ above zero.
     2026-12-01 ([scan bar source](scan-bar-source-2026-12-01.md)).
   - `funnel`: a completed scan's collect funnel, null when gated; an event without it has an unknown
     funnel. Contract counts: `selected`, `scanned`, `fetch_failed`, `insufficient`,
-    `coverage_excluded`, `dynamic_excluded`. `fetch_failed` counts a contract whose daily or hourly read failed,
-    inside `fetch_data` too (since 2026-12-01 a failed read is no longer replaced by a yfinance frame). These do not partition `selected`: a contract that
+    `coverage_excluded`, `dynamic_excluded`. `fetch_failed` counts a contract whose daily or hourly read
+    failed, inside `fetch_data` too (since 2026-12-01 a failed read is no longer replaced by a yfinance
+    frame); a failed dynamic name is instead a `fetch_failed` reason in the dynamic block, so read the two
+    together. These do not partition `selected`: a contract that
     raises after scanning counts in both `scanned` and `errors`. Native setup counts: `raw_setups` (and
     `raw_setups_by_strategy`), `duplicates`, `account_risk_unavailable`, `rejected_by_rule` (by
     `RiskRule` id; `unclassified` when no shared rule refused: sizing, the bracket check or the

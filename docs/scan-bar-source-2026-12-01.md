@@ -43,15 +43,18 @@ from the scan, not mis-carded, a supply loss of about 3–15 names per scan.
   spaced, first come first served, 60 / `max_per_minute` s apart (0.4 s at 150), with no burst credit after idle:
   a sliding window would grant 150 at once and then block about 56 s inside the read deadline. News, corporate
   actions and research runners using `RequestPacer` get the same spacing.
-- **Deadline.** `market_data.bar_read_deadline_seconds` (30, at most 120, at least `timeout_seconds`) covers
-  pacing, pages and the SDK's waits. `max_requests_per_minute` (150) is documented as Alpaca data HTTP requests
+- **Deadline.** `market_data.bar_read_deadline_seconds` (30, at most 120, at least `timeout_seconds`) bounds one
+  read attempt (pacing, pages and the SDK's waits); a non-deadline failure replays up to `max_retries`, each with a
+  fresh deadline. `max_requests_per_minute` (150) is documented as Alpaca data HTTP requests
   per minute. The unread `market_data.fallback_providers` YAML key was removed from `config/config.yaml`; the
   `MarketDataConfig.fallback_providers` field remains, but nothing reads it.
 - **One source per bar read.** The composite reads from the first provider that supports the symbol. A failed read
   returns an empty frame with `attrs["bars_unavailable"]` and logs `market_data_all_failed`. `^`, `=` and
   `/` symbols are yfinance-only. `fetch_latest_price` keeps its fallback.
 - **Classification.** A contract with an unavailable daily or hourly frame counts `funnel.fetch_failed` and logs
-  `scan_bars_unavailable` (`contract`).
+  `scan_bars_unavailable` (`contract`). A static contract counts once, as `funnel.fetch_failed` (never also as a
+  coverage exclusion); a dynamic name is excluded with the reason `fetch_failed` (not `coverage` or
+  `insufficient_bars`) and the same log, counting in `funnel.dynamic_excluded`.
 - **Evidence.** Every candidate records `bars_feed` (`1d`, `1h`, `15m`; null when no feed is recorded). Each
   rate-limited GET logs `alpaca_get_rate_limited` with the URL path only.
 
@@ -59,15 +62,22 @@ from the scan, not mis-carded, a supply loss of about 3–15 names per scan.
 
 - An evidence-capacity refusal (holistic review C17) is now a visible `fetch_failed`, not a yfinance frame.
 - The dynamic-correlation check (off by default) fails open slightly more often, since a failed read yields None.
+- Price reads (`fetch_latest_price`) are paced too, which is new since b482ccc: during scan minutes each price
+  GET waits up to about 3-4 s. A worst case (a failed latest-trade read, the latest-bar read and one 429) is
+  about 11 s, past the 10 s price deadline, so that read falls back to yfinance; rare once 429s are about 0.
+- Deploy note: the config validator rejects `timeout_seconds` above 30 with no explicit
+  `bar_read_deadline_seconds` (the shipped config is fine).
 - The scan's fetch phase takes about 6 minutes instead of about 4 (about 880 requests at 150 per minute).
 
 ## Acceptance after deploy (first 10:35 scan)
 
 - No `fallback_triggered` for bars; `alpaca_get_rate_limited` about 0.
 - Page receipts at or below about 160 per minute in scan minutes; no cluster of 3 s read durations.
-- `funnel.fetch_failed` about 0, and every candidate's `bars_feed` is `alpaca:sip`.
+- `funnel.fetch_failed` about 0 (read together with the dynamic block's `fetch_failed` reasons), and every
+  candidate's `bars_feed` `1d` and `1h` is `alpaca:sip` (`15m` is null when 15m bars are not fetched).
 
 ## Deferred
 
-No process-wide Alpaca budget: PEAD, insider watch, news, card statistics and research keep their own per-read
-pacers, outside the scan's fetch phase. Revisit if the rate-limit log shows other paths.
+No process-wide Alpaca budget: PEAD, insider watch and news run outside the scan's fetch phase, and only news,
+corporate actions and research have their own pacers (the PEAD provider has none). Revisit if the rate-limit log
+shows other paths.
