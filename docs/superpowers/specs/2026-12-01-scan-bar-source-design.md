@@ -67,7 +67,8 @@ reads exceed 10 s.
 
 - **A. Fail closed only** (drop the yfinance cascade). Every residual timeout becomes a dropped name, so this one
   alone loses supply.
-- **B. Even spacing of the existing pacer.** Rejected: the replay shows bursts are not the cause.
+- **B. Even spacing of the existing pacer.** Rejected as a cure for the 429s: the replay shows bursts are not the
+  cause. Adopted later for a different reason (see Design item 5).
 - **C. Lower the per-read rate** (about 110 per minute). This is a config-only change, but page counts vary by
   name and time of day, so the margin is a guess.
 - **D. Shared process-wide data pacer in the transport.** It covers every consumer. It is wider than the evidence
@@ -111,6 +112,13 @@ reads exceed 10 s.
    - `fetch_data` no longer acquires the pacer per read.
    - yfinance reads (futures, keyless ad hoc tools) are unpaced. This is my call: Alpaca's limit is what the pacer
      exists for.
+   - **`RequestPacer` grants are evenly spaced**, reserved first come first served at `60 / max_per_minute` s
+     apart (0.4 s at 150). The first grant after an idle spell is immediate, and idle time earns no burst credit.
+     - Why (Task 2 review ruling): the pacer is now acquired inside the read deadline. A sliding window granted
+       150 at once and then blocked for about 56 s, which discarded bar reads already in flight and pushed scan-time
+       price reads past their 10 s deadline.
+     - Spaced, a wait is bounded by the reservations ahead of it: about 3–4 s with 8 scan threads.
+     - Price reads stay paced, because they count against Alpaca's 200 per minute.
 6. **Scan** (`agent/copilot.py`).
    - When a contract's daily or hourly frame carries `BARS_UNAVAILABLE_ATTR`, it counts as `funnel.fetch_failed`
      (summary `fetch_failed`, label "market data unavailable") instead of `insufficient`, logged with the
