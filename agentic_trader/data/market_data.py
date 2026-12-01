@@ -1,10 +1,11 @@
+import dataclasses
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import pandas as pd
 
-from agentic_trader.config import AppConfig, load_config
+from agentic_trader.config import AppConfig, MarketDataConfig, load_config
 from agentic_trader.constants import (
     DEFAULT_DATA_MAX_RETRIES,
     DEFAULT_DATA_RETRY_BACKOFF_FACTOR,
@@ -82,8 +83,8 @@ class MarketDataFetcher:
             self.provider = provider
         else:
             cfg = config or load_config()
-            # Scan bars: the effective feed and end delay (delayed SIP never sends a recent end, so the
-            # composite never falls back to yfinance on an entitlement refusal).
+            # Scan bars: the effective feed and end delay (delayed SIP never sends a recent end). Bars never
+            # fall back to yfinance: a failed read is an unavailable one. The pacer meters each Alpaca HTTP request.
             alpaca_prov = AlpacaDataProvider(
                 api_key=cfg.alpaca_api_key,
                 api_secret=cfg.alpaca_api_secret,
@@ -91,6 +92,7 @@ class MarketDataFetcher:
                 request_timeout=cfg.market_data.timeout_seconds,
                 evidence=BarEvidenceStore(state_directory() / "market-data", cfg.market_data.evidence),
                 end_delay=cfg.market_data.bars_end_delay,
+                pacer=self.pacer,
             )
             yf_prov = YFinanceDataProvider()
 
@@ -105,6 +107,12 @@ class MarketDataFetcher:
                 backoff_factor=md_cfg.retry_backoff_factor if md_cfg else DEFAULT_DATA_RETRY_BACKOFF_FACTOR,
                 timeout_seconds=md_cfg.timeout_seconds if md_cfg else DEFAULT_DATA_TIMEOUT_SECONDS,
             )
+            bar_retry_policy = dataclasses.replace(
+                retry_policy,
+                timeout_seconds=md_cfg.bar_read_deadline_seconds
+                if md_cfg
+                else MarketDataConfig().bar_read_deadline_seconds,
+            )
             # read_executor is an injected dependency, not constructed here: a fresh
             # BoundedReadExecutor owns its own ThreadPoolExecutor whose worker threads are
             # never joined, so a new one per MarketDataFetcher construction (e.g. one per
@@ -112,7 +120,7 @@ class MarketDataFetcher:
             # composite on the shared global provider_reads pool (today's behaviour); the
             # copilot owns and injects the one dedicated, scan-sized pool it needs.
             self.provider = CompositeMarketDataProvider(
-                providers, retry_policy=retry_policy, read_executor=read_executor
+                providers, retry_policy=retry_policy, read_executor=read_executor, bar_retry_policy=bar_retry_policy
             )
 
     def _clean_yfinance_df(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -212,12 +220,10 @@ class MarketDataFetcher:
     ) -> ContractMarketData:
         """Fetch market data via resilient providers and compute all indicators."""
         # 1. Daily
-        self.pacer.acquire()
         clean_daily = self.provider.fetch_bars(ticker, "1d", period=daily_period)
         df_daily = self.compute_daily_indicators(clean_daily)
 
         # 2. Hourly
-        self.pacer.acquire()
         clean_1h = self.provider.fetch_bars(ticker, "1h", period=hourly_period)
         df_1h = self.compute_intraday_indicators(clean_1h)
 
@@ -229,7 +235,6 @@ class MarketDataFetcher:
         df_15m = pd.DataFrame()
         if include_fifteen_min:
             try:
-                self.pacer.acquire()
                 clean_15m = self.provider.fetch_bars(ticker, "15m", period=fifteen_min_period)
                 df_15m = self.compute_intraday_indicators(clean_15m)
             except Exception as e:

@@ -75,3 +75,11 @@ def test_under_configured_the_data_feed_variable_still_selects_the_bar_feed(tmp_
 
     assert config.market_data.scan_bars == "configured"
     assert (config.market_data.bars_feed, config.market_data.bars_end_delay) == ("iex", None)
+
+
+def test_bar_read_deadline_defaults_to_30_and_must_cover_the_socket_timeout():
+    assert MarketDataConfig().bar_read_deadline_seconds == 30.0
+    with pytest.raises(ValidationError):
+        MarketDataConfig(timeout_seconds=10.0, bar_read_deadline_seconds=5.0)
+    with pytest.raises(ValidationError):
+        MarketDataConfig(bar_read_deadline_seconds=121.0)

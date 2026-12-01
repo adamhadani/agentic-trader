@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import UTC
 from unittest.mock import MagicMock, patch
 
@@ -7,7 +8,9 @@ import pandas as pd
 import pytest
 
 from agentic_trader.data.market_data import MarketDataFetcher
+from agentic_trader.data.pacing import RequestPacer
 from agentic_trader.data.providers import (
+    BARS_UNAVAILABLE_ATTR,
     AlpacaDataProvider,
     CompositeMarketDataProvider,
     UnsupportedSymbolError,
@@ -113,14 +116,9 @@ def test_yfinance_provider_fetch_bars():
         assert df["Close"].iloc[-1] == 506.0
 
 
-def test_composite_provider_falls_back_when_alpaca_fails(mock_alpaca_bars_df):
-    mock_alpaca = MagicMock()
-    mock_alpaca.name = "alpaca"
-    mock_alpaca.supports_symbol.return_value = True
-    mock_alpaca.fetch_bars.side_effect = TimeoutError("Alpaca rate limited")
-
+def _frame() -> pd.DataFrame:
     dates = pd.date_range("2026-09-01", periods=5, freq="D")
-    yf_df = pd.DataFrame(
+    return pd.DataFrame(
         {
             "Open": [500.0, 501.0, 502.0, 503.0, 504.0],
             "High": [505.0, 506.0, 507.0, 508.0, 509.0],
@@ -130,20 +128,108 @@ def test_composite_provider_falls_back_when_alpaca_fails(mock_alpaca_bars_df):
         },
         index=dates,
     )
-    mock_yf = MagicMock()
-    mock_yf.name = "yfinance"
-    mock_yf.supports_symbol.return_value = True
-    mock_yf.fetch_bars.return_value = yf_df
+
+
+def _mock_provider(name: str) -> MagicMock:
+    provider = MagicMock()
+    provider.name = name
+    provider.supports_symbol.return_value = True
+    return provider
+
+
+def test_composite_reads_bars_from_one_source_and_marks_a_failed_read():
+    mock_alpaca = _mock_provider("alpaca")
+    mock_alpaca.fetch_bars.side_effect = TimeoutError("Alpaca rate limited")
+    mock_yf = _mock_provider("yfinance")
+    mock_yf.fetch_bars.return_value = _frame()
 
     composite = CompositeMarketDataProvider(
         providers=[mock_alpaca, mock_yf],
         retry_policy=RetryPolicy(max_retries=1, backoff_factor=0.01),
     )
 
-    result_df = composite.fetch_bars("SPY", "1d")
-    assert not result_df.empty
+    result = composite.fetch_bars("SPY", "1d")
+    assert result.empty and result.attrs[BARS_UNAVAILABLE_ATTR] is True
     assert mock_alpaca.fetch_bars.call_count == 2  # 1 initial + 1 retry
-    mock_yf.fetch_bars.assert_called_once_with("SPY", "1d", start=None, end=None, period=None)
+    mock_yf.fetch_bars.assert_not_called()
+
+
+def test_a_bar_read_past_its_deadline_is_marked_unavailable():
+    primary_calls = 0
+
+    def slow_bars(*args, **kwargs):
+        nonlocal primary_calls
+        primary_calls += 1
+        time.sleep(0.3)
+        return _frame()
+
+    mock_alpaca = _mock_provider("alpaca")
+    mock_alpaca.fetch_bars.side_effect = slow_bars
+    mock_yf = _mock_provider("yfinance")
+    mock_yf.fetch_bars.return_value = _frame()
+
+    composite = CompositeMarketDataProvider(
+        providers=[mock_alpaca, mock_yf],
+        retry_policy=RetryPolicy(max_retries=2, timeout_seconds=10.0),
+        bar_retry_policy=RetryPolicy(max_retries=2, timeout_seconds=0.05),
+    )
+
+    result = composite.fetch_bars("SPY", "1d")
+    assert result.attrs[BARS_UNAVAILABLE_ATTR] is True
+    assert primary_calls == 1  # a deadline is never replayed
+    mock_yf.fetch_bars.assert_not_called()
+
+
+def test_bars_use_the_bar_policy_and_prices_keep_theirs():
+    def slow_bars(*args, **kwargs):
+        time.sleep(0.2)
+        return _frame()
+
+    mock_alpaca = _mock_provider("alpaca")
+    mock_alpaca.fetch_bars.side_effect = slow_bars
+    mock_alpaca.fetch_latest_price.side_effect = RuntimeError("down")
+    mock_yf = _mock_provider("yfinance")
+    mock_yf.fetch_latest_price.return_value = 101.0
+
+    composite = CompositeMarketDataProvider(
+        providers=[mock_alpaca, mock_yf],
+        retry_policy=RetryPolicy(max_retries=0, timeout_seconds=0.05),
+        bar_retry_policy=RetryPolicy(max_retries=0, timeout_seconds=1.0),
+    )
+
+    assert not composite.fetch_bars("SPY", "1d").empty
+    assert composite.fetch_latest_price("SPY") == 101.0  # latest price still falls back
+
+
+def test_alpaca_does_not_claim_index_or_fx_symbols():
+    p = AlpacaDataProvider(api_key="k", api_secret="s")
+    assert [p.supports_symbol(s) for s in ("^VIX", "EURUSD=X", "ES=F", "/MES", "SPY", "BRK.B")] == [
+        False,
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_composite_routes_index_and_fx_symbols_to_yfinance_only(caplog):
+    alpaca_stock_client = MagicMock()
+    alpaca = AlpacaDataProvider(stock_client=alpaca_stock_client, crypto_client=MagicMock())
+    mock_yf = _mock_provider("yfinance")
+    mock_yf.fetch_bars.return_value = _frame()
+    composite = CompositeMarketDataProvider(providers=[alpaca, mock_yf], retry_policy=RetryPolicy(max_retries=0))
+
+    for symbol in ("^VIX", "EURUSD=X", "ES=F"):
+        assert not composite.fetch_bars(symbol, "1d").empty
+    assert alpaca_stock_client.get_stock_bars.call_count == 0
+    assert not [r for r in caplog.records if getattr(r, "event", None) == "fallback_triggered"]
+
+
+def test_alpaca_provider_passes_its_pacer_to_the_clients_it_builds():
+    pacer = RequestPacer(150)
+    p = AlpacaDataProvider(api_key="k", api_secret="s", pacer=pacer)
+    assert p.stock_client.pacer is pacer and p.crypto_client.pacer is pacer
 
 
 def test_composite_provider_routes_futures_directly_to_yfinance():
