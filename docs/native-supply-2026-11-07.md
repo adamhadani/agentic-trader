@@ -76,3 +76,6 @@ The card-stats replay prior, the setup base rates and the bracket counterfactual
 The live stream, built on IEX, was a thinner and differently selected population than the one that evidence
 describes. Scanning on SIP makes the live cards the population the evidence is about. It changes no threshold,
 strategy or gate.
+
+Follow-up (2026-12-01): scan bars no longer fall back to yfinance when an Alpaca read is slow, and every
+candidate records its bar source ([scan bar source](scan-bar-source-2026-12-01.md)).
