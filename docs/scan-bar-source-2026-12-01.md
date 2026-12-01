@@ -45,7 +45,8 @@ from the scan, not mis-carded, a supply loss of about 3–15 names per scan.
   actions and research runners using `RequestPacer` get the same spacing.
 - **Deadline.** `market_data.bar_read_deadline_seconds` (30, at most 120, at least `timeout_seconds`) covers
   pacing, pages and the SDK's waits. `max_requests_per_minute` (150) is documented as Alpaca data HTTP requests
-  per minute. The unread `market_data.fallback_providers` key is removed.
+  per minute. The unread `market_data.fallback_providers` YAML key was removed from `config/config.yaml`; the
+  `MarketDataConfig.fallback_providers` field remains, but nothing reads it.
 - **One source per bar read.** The composite reads from the first provider that supports the symbol. A failed read
   returns an empty frame with `attrs["bars_unavailable"]` and logs `market_data_all_failed`. `^`, `=` and
   `/` symbols are yfinance-only. `fetch_latest_price` keeps its fallback.
