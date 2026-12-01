@@ -838,8 +838,14 @@ contracts, and `non_universe_contracts` then equals the whole contract set.
 `copilot db outbox`) and check, before changing `max_cards_per_session` or the
 universe:
 
-- scan duration — expect roughly two to three minutes per scan for ~160 names at
-  two reads each; a much longer run means the pacer or the read pool is the bottleneck;
+- scan duration — the fetch phase is about total HTTP requests divided by
+  `market_data.max_requests_per_minute` (about 6 minutes at 150 for ~160 names; every page and retry counts).
+  A single read takes about pages x `scan_concurrency` x 0.4 s of pacer time, so raising `scan_concurrency`
+  adds no throughput and can push multi-page reads toward `bar_read_deadline_seconds` (at 16, a 5-page read
+  reaches 30 s);
+- price reads — `fetch_latest_price` GETs are paced too (since 2026-12-01): during scan minutes each waits up
+  to about 3-4 s. A worst case (a failed latest-trade read, the latest-bar read and one 429) is about 11 s,
+  past the 10 s price deadline, so that read falls back to yfinance; rare once 429s are about 0;
 - fetch failures — expect a handful of thin research-cohort names; a broad failure
   set means entitlement or throttling, not data quality;
 - coverage exclusions — thin names correctly dropped from strategy scanning;
@@ -848,7 +854,8 @@ universe:
 - instruments scanned versus selected — the digest's `N scanned` and the `scan`
   readiness detail; `0 of N instruments scanned` is a data failure, not a quiet market.
 
-`market_data.max_requests_per_minute` paces **the scan fetcher only**; the daily
+`market_data.max_requests_per_minute` paces **the scan fetcher only**, per HTTP request
+([scan bar source](#scan-bar-source-and-pacing)); the daily
 card-statistics labeller applies the same number through its own separate pacer and
 never starts inside a suggestion-scan window or while a scan is running. Other workers
 share the same provider feed — the prospective daily-panel worker, the forward
@@ -1843,6 +1850,32 @@ daily study harness with frozen training/forward intervals and exact feed identi
 `alpha volume-study` is research-only. `/alphas` now provides a compact explanation
 and status summary; use `alpha forward` and `alpha list` for full evidence/definitions.
 
+### Scan bar source and pacing
+
+([diagnosis](scan-bar-source-2026-12-01.md)) Alpaca limits the data API by HTTP request, and a long hourly
+read is several pages, so the scan fetcher's pacer counts requests, not reads.
+
+- **Paced per HTTP request.** The bounded Alpaca data clients take one pacer token before every GET attempt:
+  each page, each SDK 429/504 retry and the connection-reset retry, at `market_data.max_requests_per_minute`
+  (150, under the data API's 200). Grants are evenly spaced, 60 / limit seconds apart (0.4 s at 150), first come
+  first served; the first grant after idle is immediate and idle time earns no burst credit. Mutations are never
+  paced. The fetch phase of a scan takes about 6 minutes, not about 4: that is expected.
+- **Read deadline.** `market_data.bar_read_deadline_seconds` (default 30, at most 120, at least
+  `timeout_seconds`) is the deadline per bar read attempt. It covers pacing, pages and the SDK's 3 s
+  rate-limit waits. `timeout_seconds` stays the socket timeout and the deadline of latest-price reads.
+- **One source per bar read.** A bar read uses the first provider that supports the symbol and never falls back
+  to yfinance: scan bars never change source silently. Futures (`/`-prefixed), indexes (`^`) and FX (`=`)
+  symbols are yfinance's only source. A failed read returns an empty frame marked `bars_unavailable` and logs
+  `market_data_all_failed`. `fetch_latest_price` keeps its yfinance fallback.
+- **Reading the logs.** `alpaca_get_rate_limited` (WARNING, URL path only) is one rate-limited GET that the
+  SDK is about to wait 3 s on and retry; a few per scan are noise, a cluster means the combined request rate is
+  too high (other workers share the feed). `scan_bars_unavailable` (WARNING, `contract`) is a contract whose
+  daily or hourly read failed; it counts in `funnel.fetch_failed`, as does an evidence-capacity refusal. A
+  failed dynamic name never reaches that count: its read is the dynamic block's `fetch_failed` reason (log
+  `scan_bars_unavailable` too), so read `funnel.fetch_failed` together with the dynamic block's `fetch_failed`
+  reasons. Both should be about 0 after a normal scan. Every candidate's `bars_feed` `1d` and `1h` should read
+  `alpaca:sip`; `15m` is null when 15m bars are not fetched ([card evidence](card-evidence.md#limits)).
+
 ### Scan bars on delayed SIP
 
 Since 2026-11-07 the shipped config sets `market_data.scan_bars: sip_delayed` (code default
@@ -1934,8 +1967,10 @@ evidence (the card-stats prior, the setup base rates, the bracket counterfactual
     its `scan_candidates_ranked` event carries `bars: {feed: alpaca:sip, end_delay_minutes: 16}`;
   - the active `uv run copilot doctor` reports market data OK ("Delayed alpaca:sip request (ending 16 min
     ago) permitted; recent alpaca:iex request permitted"), and `doctor --readiness` stays ready;
-  - no yfinance fallback in bar evidence: no `fallback_triggered` log with `failed_provider: alpaca`
-    during a scan, and that day's `market-data/<date>/*/manifest.json` requests carry
+  - no yfinance fallback in bar evidence: no bar frame carries another feed's label. A
+    `fallback_triggered` log with `failed_provider: alpaca` is now also emitted for a failed single-source bar
+    read (as "none (all exhausted)") and for price cascades, so it is not itself a bar fallback; check the
+    bar evidence below, and that day's `market-data/<date>/*/manifest.json` requests carry
     `feed: alpaca:sip` with `end_inclusive` at least 16 minutes before `requested_at` (a failed
     `result.json` with `http_status: 403` means the clamp is missing);
   - `raw_setups` in the `scan_candidates_ranked` funnel in line with the SIP replay: about 3 a scan in

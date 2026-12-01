@@ -93,7 +93,7 @@ from agentic_trader.data.earnings_capture import EarningsCaptureStore, default_c
 from agentic_trader.data.filings_capture import FilingsCaptureStore, FilingsLookup
 from agentic_trader.data.market_data import ContractMarketData, MarketDataFetcher
 from agentic_trader.data.pacing import RequestPacer
-from agentic_trader.data.providers import AlpacaDataProvider
+from agentic_trader.data.providers import BARS_UNAVAILABLE_ATTR, AlpacaDataProvider
 from agentic_trader.diagnostics.readiness import HealthComponent, ReadinessService
 from agentic_trader.execution.auto_entry import (
     ABANDONED_REASON,
@@ -281,6 +281,16 @@ _DYNAMIC_EXCLUSION_PHRASES = {
 }
 
 
+def _frame_attr(data: Any, frame_name: str, key: str) -> Any:
+    """``key`` from the attrs of ``data.<frame_name>``, or None when the frame is absent or carries none."""
+    return getattr(getattr(data, frame_name, None), "attrs", {}).get(key)
+
+
+def _bars_unavailable(data: Any) -> bool:
+    """True when a bar read for this dataset failed (a daily or hourly frame carries the marker)."""
+    return bool(_frame_attr(data, "daily", BARS_UNAVAILABLE_ATTR) or _frame_attr(data, "hourly", BARS_UNAVAILABLE_ATTR))
+
+
 class ScanBusyError(RuntimeError):
     """A bounded wait for the scan lock expired: another scan is still running."""
 
@@ -354,9 +364,9 @@ class TradingCopilot:
             # One dedicated, scan-sized read-capacity pool, owned by the copilot for its
             # lifetime; MarketDataFetcher never constructs its own (that would leak a
             # ThreadPoolExecutor per ad hoc fetcher construction elsewhere, e.g. backtests).
-            # Headroom over scan_concurrency: the primary leg can hold every scan slot
-            # for its full timeout while the fallback leg and the one-minute position
-            # monitor still need slots of their own.
+            # Headroom over scan_concurrency: bar reads can hold every scan slot for their
+            # full deadline while price reads (which still cascade) and the one-minute
+            # position monitor still need slots of their own.
             self._scan_read_executor = BoundedReadExecutor(
                 workers=2 * config.market_data.scan_concurrency + DEFAULT_READ_WORKERS
             )
@@ -1225,6 +1235,8 @@ class TradingCopilot:
             approved_candidates: list[tuple[Any, Any, Any]] = []
             # The completed scan's journal funnel: contracts by gate, native setups by where they went.
             funnel = ScanFunnel()
+            # contract -> the observed source of each bar frame, journaled beside the configured scan ``bars``.
+            bar_feeds: dict[str, dict[str, str | None]] = {}
             # One corporate-action read per scan: the deterministic COLLECT pass and the send phase
             # judge every equity candidate against the same capture (None when the feature is off).
             corporate_lookup = await self._corporate_actions_lookup(datetime.now(UTC))
@@ -1356,6 +1368,9 @@ class TradingCopilot:
                     extra={"event": "coverage_gate_error"},
                 )
                 excluded, coverage_note = set(), "Coverage gate skipped: gate raised an exception"
+            # A failed bar read is a fetch failure, counted once by the per-contract loop: its
+            # empty frame is not a coverage finding.
+            excluded = {c for c in excluded if not _bars_unavailable(datasets.get(c))}
             summary["coverage_excluded"] = sorted(excluded)
             summary["coverage_note"] = coverage_note
             if coverage_note:
@@ -1417,6 +1432,11 @@ class TradingCopilot:
                     )
                     continue
 
+                bar_feeds[contract] = {
+                    "1d": _frame_attr(data, "daily", "feed"),
+                    "1h": _frame_attr(data, "hourly", "feed"),
+                    "15m": _frame_attr(data, "fifteen_minute", "feed"),
+                }
                 inst_class = getattr(info, "asset_class", AssetClass.FUTURES)
                 logger.info(f"Scanning contract {contract} ({info.name} - {info.ticker}) [{inst_class}]...")
                 # This contract's setups iterated and classified: the guard counts the difference as lost.
@@ -1431,6 +1451,17 @@ class TradingCopilot:
                             # partial, so it must not count as complete (nor its forecast as fresh).
                             observed_as_of = (observed_as_of or datetime.now(UTC)) - bars_delay
                         await self.alpha_shadow.observe(alpha_snapshot, data, as_of=observed_as_of)
+
+                    # The hourly frame, not the 4h one: resampling an empty frame drops its attrs.
+                    if _bars_unavailable(data):
+                        funnel.fetch_failed += 1
+                        summary["fetch_failed"].append(contract)
+                        logger.warning(
+                            "Bars unavailable for %s; counted as fetch_failed",
+                            contract,
+                            extra={"event": "scan_bars_unavailable", "contract": contract},
+                        )
+                        continue
 
                     if data.daily.empty or data.four_hour.empty:
                         funnel.insufficient += 1
@@ -2127,6 +2158,7 @@ class TradingCopilot:
                     calendar_block=calendar_block,
                     regime_block=regime_block,
                     funnel=funnel.journal_block(),
+                    bar_feeds=bar_feeds,
                     notice=llm_notice,
                     ranked=ranked[:native_count],
                     outcomes=outcomes[:native_count],
@@ -2309,6 +2341,7 @@ class TradingCopilot:
                 calendar_block=calendar_block,
                 regime_block=regime_block,
                 funnel=None,
+                bar_feeds={},
                 notice=notice,
                 ranked=[],
                 outcomes=[],
@@ -2622,6 +2655,7 @@ class TradingCopilot:
         calendar_block: Mapping[str, Any],
         regime_block: Mapping[str, Any] | None,
         funnel: Mapping[str, Any] | None,
+        bar_feeds: Mapping[str, Mapping[str, str | None]],
         notice: ScanNotice | None = None,
         ranked: list[tuple[Any, Any, Any]],
         outcomes: list[str | None],
@@ -2658,6 +2692,8 @@ class TradingCopilot:
                     "shadow": shadow_by_rank[rank - 1],
                     "llm": llm_by_rank[rank - 1],
                     "news": news_by_rank[rank - 1],
+                    # The observed source of each bar frame, beside the scan-level configured ``bars``.
+                    "bars_feed": dict(bar_feeds.get(candidate.contract) or {"1d": None, "1h": None, "15m": None}),
                     # The filing-veto evidence the evaluator saw ({status, would_block, category, would_refuse, exempt}); null for a
                     # short, a non-equity, a veto that is off or no lookup. Descriptive, never a gate.
                     "filings": self._journal_filings(candidate, filings_lookup, decided_at),
@@ -2881,6 +2917,13 @@ class TradingCopilot:
             data = datasets.get(entry.symbol)
             if isinstance(data, BaseException) or data is None:
                 excluded[entry.symbol] = "fetch_failed"
+            elif _bars_unavailable(data):
+                excluded[entry.symbol] = "fetch_failed"
+                logger.warning(
+                    "Bars unavailable for %s; counted as fetch_failed",
+                    entry.symbol,
+                    extra={"event": "scan_bars_unavailable", "contract": entry.symbol},
+                )
             elif entry.symbol in coverage_excluded:
                 excluded[entry.symbol] = "coverage"
             else:

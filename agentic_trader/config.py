@@ -1077,7 +1077,12 @@ class MarketDataConfig(BaseModel):
     max_retries: int = DEFAULT_DATA_MAX_RETRIES
     retry_backoff_factor: float = DEFAULT_DATA_RETRY_BACKOFF_FACTOR
     scan_concurrency: int = Field(default=8, ge=1, le=32)
+    # Alpaca data HTTP requests per minute for the scan fetcher; every page and retry counts.
     max_requests_per_minute: int = Field(default=150, ge=1, le=1000)
+    # Deadline for one bar-read attempt (pacing, pages and alpaca-py's rate-limit waits included; a
+    # non-deadline failure replays up to max_retries, each attempt with a fresh deadline);
+    # `timeout_seconds` stays the per-request socket timeout and must fit inside it.
+    bar_read_deadline_seconds: float = Field(default=30.0, gt=0, le=120, allow_inf_nan=False)
     # Scan bars: the scan fetcher and every reader in its units (the dynamic universe, the card labellers, the
     # doctor probe). "configured" reads `alpaca_feed`, which ALPACA_DATA_FEED overrides; "sip_delayed" reads SIP
     # with every request ending `sip_delay_minutes` back, since the free plan refuses a SIP end under 15 minutes
@@ -1085,6 +1090,12 @@ class MarketDataConfig(BaseModel):
     # queueing or clock skew turns it into a 403. Broker quotes (`AppConfig.alpaca_data_feed`) never follow this.
     scan_bars: Literal["configured", "sip_delayed"] = "configured"
     sip_delay_minutes: int = Field(default=16, ge=16, le=60)
+
+    @model_validator(mode="after")
+    def _deadline_covers_socket_timeout(self) -> MarketDataConfig:
+        if self.bar_read_deadline_seconds < self.timeout_seconds:
+            raise ValueError("market_data.bar_read_deadline_seconds must be at least timeout_seconds")
+        return self
 
     @property
     def bars_feed(self) -> str:

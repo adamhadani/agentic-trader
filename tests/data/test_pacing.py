@@ -2,6 +2,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
+import pytest
 
 from agentic_trader.data.market_data import MarketDataFetcher
 from agentic_trader.data.pacing import RequestPacer
@@ -20,42 +21,46 @@ class FakeClock:
         self.now += seconds
 
 
-def test_pacer_allows_a_burst_up_to_the_limit_then_waits_for_the_window():
+def test_pacer_spaces_grants_evenly():
     clock = FakeClock()
-    pacer = RequestPacer(3, clock=clock, sleep=clock.sleep)
+    pacer = RequestPacer(150, clock=clock, sleep=clock.sleep)
     for _ in range(3):
         pacer.acquire()
-    assert clock.slept == []
-    pacer.acquire()  # fourth request within the same minute must wait for the oldest to age out
-    assert len(clock.slept) == 1 and 59.9 <= clock.slept[0] <= 60.0
+    assert clock.slept == [pytest.approx(0.4), pytest.approx(0.4)]
 
 
-def test_pacer_frees_capacity_as_the_window_slides():
+def test_pacer_grants_immediately_after_an_idle_interval_without_burst_credit():
     clock = FakeClock()
-    pacer = RequestPacer(2, clock=clock, sleep=clock.sleep)
+    pacer = RequestPacer(150, clock=clock, sleep=clock.sleep)
     pacer.acquire()
-    clock.now += 30
-    pacer.acquire()
-    clock.now += 31  # first request is now 61 s old
+    clock.now += 10
     pacer.acquire()
     assert clock.slept == []
+    pacer.acquire()
+    assert clock.slept == [pytest.approx(0.4)]
 
 
-def test_pacer_is_safe_across_threads():
-    clock = FakeClock()
+def test_pacer_reserves_slots_in_order_across_threads():
+    clock = FakeClock()  # sleeps are recorded, not applied: every thread reserves against the same instant
     lock = threading.Lock()
+    slept = []
 
     def sleep(seconds):
         with lock:
-            clock.sleep(seconds)
+            slept.append(seconds)
 
-    pacer = RequestPacer(5, clock=clock, sleep=sleep)
+    pacer = RequestPacer(60, clock=clock, sleep=sleep)  # 1 s spacing
     threads = [threading.Thread(target=pacer.acquire) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(clock.slept) >= 1
+    assert sorted(slept) == [pytest.approx(float(n)) for n in range(1, 8)]  # the eighth grant was immediate
+
+
+def test_pacer_rejects_a_non_positive_rate():
+    with pytest.raises(ValueError):
+        RequestPacer(0)
 
 
 class FakeProvider:
@@ -76,13 +81,19 @@ class RecordingPacer:
         self.calls += 1
 
 
-def test_fetch_data_acquires_the_pacer_once_per_provider_read():
+def test_fetch_data_does_not_pace_per_read():
     pacer = RecordingPacer()
     fetcher = MarketDataFetcher(provider=FakeProvider(), pacer=pacer)
 
-    fetcher.fetch_data(contract="X", ticker="X", include_fifteen_min=False)
-    assert pacer.calls == 2  # daily + hourly, no 15m read
+    fetcher.fetch_data("SPY", "SPY")
+    assert pacer.calls == 0
 
-    pacer.calls = 0
-    fetcher.fetch_data(contract="X", ticker="X", include_fifteen_min=True)
-    assert pacer.calls == 3  # daily + hourly + 15m
+
+def test_the_fetcher_paces_alpaca_http_requests_and_sets_the_bar_deadline(app_config):
+    config = app_config.model_copy(update={"alpaca_api_key": "fake-key", "alpaca_api_secret": "fake-secret"})
+    pacer = RecordingPacer()
+    fetcher = MarketDataFetcher(config=config, pacer=pacer)
+    alpaca = fetcher.provider.providers[0]
+    assert alpaca.stock_client.pacer is pacer
+    assert fetcher.provider.bar_retry_policy.timeout_seconds == config.market_data.bar_read_deadline_seconds
+    assert fetcher.provider.retry_policy.timeout_seconds == config.market_data.timeout_seconds

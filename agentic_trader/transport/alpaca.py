@@ -7,10 +7,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import requests
+from alpaca.common.exceptions import RetryException
 from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.historical.news import NewsClient
@@ -18,6 +19,9 @@ from alpaca.data.historical.screener import ScreenerClient
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import AssetStatus
 
+
+if TYPE_CHECKING:
+    from agentic_trader.data.pacing import RequestPacer
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +41,17 @@ class BoundedTransport:
 
     alpaca-py exposes neither timeout nor retry options on TradingClient. Keep
     this single SDK extension covered by real HTTP contract tests when upgrading.
-    GET retains the SDK's bounded rate-limit/server retry policy.
+    GET retains the SDK's bounded rate-limit/server retry policy. When a pacer is
+    given, every GET HTTP attempt (each page, each SDK rate-limit retry and the
+    connection-reset retry) acquires it first; mutations are never paced.
     """
 
-    def __init__(self, *args: Any, request_timeout: float, **kwargs: Any):
+    def __init__(self, *args: Any, request_timeout: float, pacer: RequestPacer | None = None, **kwargs: Any):
         if not math.isfinite(request_timeout) or request_timeout <= 0:
             raise ValueError("Positive finite Alpaca transport timeout required")
         super().__init__(*args, **kwargs)
         self.request_timeout = request_timeout
+        self.pacer = pacer
         self._response_observer: ContextVar[Callable[[ResponsePage], None] | None] = ContextVar(
             "alpaca_response_observer", default=None
         )
@@ -62,12 +69,30 @@ class BoundedTransport:
         finally:
             self._response_observer.reset(token)
 
+    def _attempt(self, method: str, url: str, opts: dict, retry: int, *, is_get: bool) -> tuple[datetime, dict]:
+        """One HTTP attempt: paced for GETs, SDK rate-limit retries logged (path only).
+
+        Returns the request's start, taken after the pacer wait so page evidence never
+        includes queueing, with the parsed response.
+        """
+        if is_get and self.pacer is not None:
+            self.pacer.acquire()
+        requested = datetime.now(UTC)
+        try:
+            return requested, super()._one_request(method, url, opts, retry)  # type: ignore[misc]
+        except RetryException:
+            logger.warning(
+                "Alpaca GET %s rate-limited (HTTP 429/504); the SDK waits and retries",
+                urlsplit(url).path,
+                extra={"event": "alpaca_get_rate_limited"},
+            )
+            raise
+
     def _one_request(self, method: str, url: str, opts: dict, retry: int) -> dict:
         is_get = method.upper() == "GET"
         merged_opts = {**opts, "timeout": self.request_timeout}
         try:
-            requested = datetime.now(UTC)
-            result = super()._one_request(method, url, merged_opts, retry if is_get else 0)  # type: ignore[misc]
+            requested, result = self._attempt(method, url, merged_opts, retry if is_get else 0, is_get=is_get)
         except requests.exceptions.ConnectionError:
             # Only idempotent GETs retry here: the SDK's own `retry` only covers
             # HTTP 429/504 status codes, never a transport-level reset raised by
@@ -85,8 +110,7 @@ class BoundedTransport:
                 "Retrying Alpaca GET once after a transport-level connection reset",
                 extra={"event": "alpaca_get_connection_retry", "path": urlsplit(url).path},
             )
-            requested = datetime.now(UTC)
-            result = super()._one_request(method, url, merged_opts, retry)  # type: ignore[misc]
+            requested, result = self._attempt(method, url, merged_opts, retry, is_get=is_get)
         if observer := self._response_observer.get():
             observer(
                 ResponsePage(

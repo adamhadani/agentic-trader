@@ -27,6 +27,7 @@ from agentic_trader.constants import (
     DEFAULT_INTRADAY_LOOKBACK_PERIOD,
 )
 from agentic_trader.data.evidence import BarAcquisitionError, BarEvidenceStore
+from agentic_trader.data.pacing import RequestPacer
 from agentic_trader.market.bars import OHLCV
 from agentic_trader.market.quality import SOURCE_QUALITY_ATTR, BarSourceQuality
 from agentic_trader.resilience.fallback import (
@@ -44,6 +45,9 @@ from agentic_trader.transport.alpaca import (
 
 
 logger = logging.getLogger(__name__)
+
+# Set on the empty frame a failed bar read returns, so a caller can tell "no bars" from "unavailable".
+BARS_UNAVAILABLE_ATTR = "bars_unavailable"
 
 
 class UnsupportedSymbolError(Exception):
@@ -137,6 +141,7 @@ class AlpacaDataProvider:
         evidence: BarEvidenceStore | None = None,
         end_delay: timedelta | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        pacer: RequestPacer | None = None,
     ):
         self._name = "alpaca"
         self.evidence = evidence
@@ -151,7 +156,7 @@ class AlpacaDataProvider:
             self.stock_client: StockHistoricalDataClient | None = stock_client
         elif api_key and api_secret:
             self.stock_client = BoundedStockDataClient(
-                api_key=api_key, secret_key=api_secret, request_timeout=request_timeout
+                api_key=api_key, secret_key=api_secret, request_timeout=request_timeout, pacer=pacer
             )
         else:
             self.stock_client = None
@@ -160,7 +165,7 @@ class AlpacaDataProvider:
             self.crypto_client: CryptoHistoricalDataClient | None = crypto_client
         elif api_key and api_secret:
             self.crypto_client = BoundedCryptoDataClient(
-                api_key=api_key, secret_key=api_secret, request_timeout=request_timeout
+                api_key=api_key, secret_key=api_secret, request_timeout=request_timeout, pacer=pacer
             )
         else:
             self.crypto_client = None
@@ -171,8 +176,8 @@ class AlpacaDataProvider:
 
     def supports_symbol(self, symbol: str) -> bool:
         sym = symbol.strip().upper()
-        # Alpaca does not offer CME futures continuous data (/MES, ES=F, etc.)
-        if sym.startswith("/") or "=F" in sym:
+        # Alpaca offers no CME futures (/MES, ES=F), index (^VIX) or FX (EURUSD=X) series
+        if sym.startswith(("/", "^")) or "=" in sym:
             return False
         # Needs client instance or credentials
         if "/" in sym:
@@ -502,8 +507,12 @@ class YFinanceDataProvider:
 
 class CompositeMarketDataProvider:
     """
-    Composite provider orchestrating multiple MarketDataProviders using
-    LangChain-inspired RunnableWithFallbacks for resilient cascading execution.
+    Composite provider orchestrating multiple MarketDataProviders.
+
+    Bars come from exactly one source, the first provider that supports the symbol, under
+    ``bar_retry_policy``: a failed read returns an empty frame marked ``BARS_UNAVAILABLE_ATTR``
+    and never cascades, so bars labelled with one feed are never another's. Latest prices
+    still cascade through every supporting provider (``RunnableWithFallbacks``).
     """
 
     def __init__(
@@ -511,11 +520,13 @@ class CompositeMarketDataProvider:
         providers: list[MarketDataProvider],
         retry_policy: RetryPolicy | None = None,
         read_executor: BoundedReadExecutor | None = None,
+        bar_retry_policy: RetryPolicy | None = None,
     ):
         if not providers:
             raise ValueError("CompositeMarketDataProvider requires at least one provider")
         self.providers = providers
         self.retry_policy = retry_policy or RetryPolicy()
+        self.bar_retry_policy = bar_retry_policy or self.retry_policy
         self.read_executor = read_executor if read_executor is not None else provider_reads
 
     @property
@@ -538,7 +549,6 @@ class CompositeMarketDataProvider:
             raise UnsupportedSymbolError(f"No configured provider supports symbol '{symbol}'")
 
         primary = candidates[0]
-        fallbacks = candidates[1:]
 
         def make_fetcher(prov: MarketDataProvider) -> Callable[..., pd.DataFrame]:
             def _call() -> pd.DataFrame:
@@ -549,10 +559,10 @@ class CompositeMarketDataProvider:
 
         runner = RunnableWithFallbacks[Any, pd.DataFrame](
             primary=make_fetcher(primary),
-            fallbacks=[make_fetcher(f) for f in fallbacks],
-            retry_policy=self.retry_policy,
+            fallbacks=[],
+            retry_policy=self.bar_retry_policy,
             primary_name=primary.name,
-            fallback_names=[f.name for f in fallbacks],
+            fallback_names=[],
             read_executor=self.read_executor,
         )
 
@@ -566,7 +576,9 @@ class CompositeMarketDataProvider:
                 e,
                 extra={"event": "market_data_all_failed", "symbol": symbol, "timeframe": timeframe},
             )
-            return pd.DataFrame()
+            unavailable = pd.DataFrame()
+            unavailable.attrs[BARS_UNAVAILABLE_ATTR] = True
+            return unavailable
 
     def fetch_latest_price(self, symbol: str) -> float | None:
         candidates = [p for p in self.providers if p.supports_symbol(symbol)]

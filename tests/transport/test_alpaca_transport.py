@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import pytest
 import requests
-from alpaca.common.exceptions import APIError
+from alpaca.common.exceptions import APIError, RetryException
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import AssetStatus
 
-from agentic_trader.transport.alpaca import BoundedTradingClient
+from agentic_trader.transport.alpaca import BoundedStockDataClient, BoundedTradingClient
 
 
 FAKE_KEY = "fake-key"
@@ -148,3 +151,152 @@ def test_list_us_equity_assets_rejects_unexpected_payloads(monkeypatch, payload)
     client = BoundedTradingClient("key", "secret", paper=True, request_timeout=5.0)
     with pytest.raises(ValueError, match="asset listing"):
         client.list_us_equity_assets(AssetStatus.ACTIVE)
+
+
+class CountingPacer:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def acquire(self) -> None:
+        self.calls += 1
+
+
+def _make_data_client(pacer: CountingPacer | None) -> BoundedStockDataClient:
+    return BoundedStockDataClient(FAKE_KEY, FAKE_SECRET, url_override=FAKE_BASE_URL, request_timeout=1.0, pacer=pacer)
+
+
+_DATA_PARENT = "agentic_trader.transport.alpaca.StockHistoricalDataClient._one_request"
+
+
+def test_a_paced_get_takes_one_token_per_http_attempt(monkeypatch):
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    monkeypatch.setattr(_DATA_PARENT, lambda self, method, url, opts, retry: {"ok": True})
+
+    assert client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3) == {"ok": True}
+    assert pacer.calls == 1
+
+
+def test_a_connection_retry_takes_a_second_token(monkeypatch):
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    attempts: list[int] = []
+
+    def fake_parent(self, method, url, opts, retry):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise requests.exceptions.ConnectionError("Connection reset by peer")
+        return {"ok": True}
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+
+    assert client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3) == {"ok": True}
+    assert pacer.calls == 2
+
+
+def test_a_mutation_never_takes_a_token(monkeypatch):
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    monkeypatch.setattr(_DATA_PARENT, lambda self, method, url, opts, retry: {"ok": True})
+
+    client._one_request("POST", f"{FAKE_BASE_URL}/v2/x", {}, 3)
+    assert pacer.calls == 0
+
+
+def test_sdk_rate_limit_retries_are_each_paced_and_logged(monkeypatch, caplog):
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    attempts: list[int] = []
+
+    def fake_parent(self, method, url, opts, retry):
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise RetryException()
+        return {"bars": {}, "next_page_token": None}
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+    monkeypatch.setattr("alpaca.common.rest.time.sleep", lambda seconds: None)
+
+    with caplog.at_level(logging.WARNING):
+        client.get("/stocks/bars", {"symbols": "SPY"})
+
+    assert pacer.calls == 3
+    limited = [r for r in caplog.records if getattr(r, "event", None) == "alpaca_get_rate_limited"]
+    assert len(limited) == 2
+    assert all(
+        "/v2/stocks/bars" in r.getMessage() and "?" not in r.getMessage() and "SPY" not in r.getMessage()
+        for r in limited
+    )
+
+
+def test_a_429_after_the_last_retry_is_not_logged_as_rate_limited(monkeypatch, caplog):
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+
+    def fake_parent(self, method, url, opts, retry):
+        raise APIError("rate limit exceeded")
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+
+    with caplog.at_level(logging.WARNING), pytest.raises(APIError):
+        client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 0)
+
+    assert pacer.calls == 1
+    assert not [r for r in caplog.records if getattr(r, "event", None) == "alpaca_get_rate_limited"]
+
+
+def test_an_unpaced_client_still_works(monkeypatch):
+    client = _make_data_client(None)
+    monkeypatch.setattr(_DATA_PARENT, lambda self, method, url, opts, retry: {"ok": True})
+
+    assert client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3) == {"ok": True}
+    assert client.pacer is None
+
+
+def test_every_page_of_a_paginated_bar_read_takes_a_token(monkeypatch):
+    # Pins per-page pacing against SDK changes: get_stock_bars follows next_page_token itself.
+    pacer = CountingPacer()
+    client = _make_data_client(pacer)
+    pages = [
+        {"bars": {"SPY": []}, "next_page_token": "page-2"},
+        {"bars": {"SPY": []}, "next_page_token": None},
+    ]
+    served: list[dict] = []
+
+    def fake_parent(self, method, url, opts, retry):
+        served.append(opts.get("params", {}))
+        return pages[len(served) - 1]
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+
+    client.get_stock_bars(StockBarsRequest(symbol_or_symbols="SPY", timeframe=TimeFrame.Day))
+
+    assert len(served) == 2
+    assert pacer.calls == 2
+
+
+def test_page_evidence_is_timestamped_after_the_pacer_wait(monkeypatch):
+    # `requested_at` is the HTTP request's start, not the moment the read queued for a token.
+    class SlowPacer:
+        def acquire(self) -> None:
+            time.sleep(0.3)
+
+    for connection_retry in (False, True):
+        client = BoundedStockDataClient(
+            FAKE_KEY, FAKE_SECRET, url_override=FAKE_BASE_URL, request_timeout=1.0, pacer=SlowPacer()
+        )
+        attempts: list[int] = []
+
+        def fake_parent(self, method, url, opts, retry, attempts=attempts, connection_retry=connection_retry):
+            attempts.append(1)
+            if connection_retry and len(attempts) == 1:
+                raise requests.exceptions.ConnectionError("reset")
+            return {"ok": True}
+
+        monkeypatch.setattr(_DATA_PARENT, fake_parent)
+        pages = []
+        with client.observe_responses(pages.append):
+            client._one_request("GET", f"{FAKE_BASE_URL}/v2/stocks/bars", {}, 3)
+
+        [page] = pages
+        assert (page.received_at - page.requested_at).total_seconds() < 0.2
