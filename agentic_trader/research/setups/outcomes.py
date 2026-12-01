@@ -712,7 +712,7 @@ def label_journaled(
     proxy from the earliest decision of all, once, even when it is also a candidate) -- and
     reused for every one of that symbol's candidates, since ``label_bracket`` walks
     forward from its own ``decision_at`` regardless of any earlier bars already in the
-    frame. Fetches are paced with the same sliding-window ``RequestPacer`` the setup
+    frame. Fetches are paced with the same evenly spaced ``RequestPacer`` the setup
     runner uses, so a wide symbol population cannot exceed the configured provider rate.
     A fetch failure for a symbol marks every one of its candidates ``FETCH_FAILED_HIT``
     -- distinct from IMMATURE, which means "not enough elapsed bars yet" -- rather than
