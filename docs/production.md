@@ -1867,9 +1867,12 @@ read is several pages, so the scan fetcher's pacer counts requests, not reads.
   to yfinance: scan bars never change source silently. Futures (`/`-prefixed), indexes (`^`) and FX (`=`)
   symbols are yfinance's only source. A failed read returns an empty frame marked `bars_unavailable` and logs
   `market_data_all_failed`. `fetch_latest_price` keeps its yfinance fallback.
-- **Reading the logs.** `alpaca_get_rate_limited` (WARNING, URL path only) is one rate-limited GET that the
-  SDK is about to wait 3 s on and retry; a few per scan are noise, a cluster means the combined request rate is
-  too high (other workers share the feed). `scan_bars_unavailable` (WARNING, `contract`) is a contract whose
+- **Reading the logs.** `alpaca_get_rate_limited` (WARNING, URL path and HTTP status only) is one GET that the
+  SDK is about to wait 3 s on and retry. Its message names the status: 429 is a rate limit, and a cluster of them
+  means the combined request rate is too high (other workers share the feed); 504 is an Alpaca gateway timeout,
+  not our rate. A few per scan are noise. Trading-API GETs log it too (`/v2/orders/…`, `/v2/positions`): eight
+  hit the minute's reconciliation reads at 2026-12-01 10:10 ET, a minute after the WMT stop filled, before the
+  status was logged. `scan_bars_unavailable` (WARNING, `contract`) is a contract whose
   daily or hourly read failed; it counts in `funnel.fetch_failed`, as does an evidence-capacity refusal. A
   failed dynamic name never reaches that count: its read is the dynamic block's `fetch_failed` reason (log
   `scan_bars_unavailable` too), so read `funnel.fetch_failed` together with the dynamic block's `fetch_failed`

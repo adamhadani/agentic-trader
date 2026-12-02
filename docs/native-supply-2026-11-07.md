@@ -79,3 +79,6 @@ strategy or gate.
 
 Follow-up (2026-12-01): scan bars no longer fall back to yfinance when an Alpaca read is slow, and every
 candidate records its bar source ([scan bar source](scan-bar-source-2026-12-01.md)).
+
+Follow-up (2026-12-02): on the days with no native card, TREND_PULLBACK found no setup; nothing downstream dropped
+one ([thin days](native-supply-thin-days-2026-12-02.md)).
