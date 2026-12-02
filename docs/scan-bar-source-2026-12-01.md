@@ -32,15 +32,16 @@ journal still said `bars.feed: alpaca:sip` for the whole scan, and the fallback 
 
 ## Impact
 
-0 of 32 signals and 0 of 129 journaled candidates since 2026-11-09 had a timed-out read in their scan.
+No sent card (0 of 32) and no journaled candidate (0 of 129) since 2026-11-09 had a read that timed out.
 
 **Correction (2026-12-02).** This section first said the affected names failed the coverage gate and were lost
-from the scan. They were not: every suggestion scan from 2026-11-02 to 2026-11-30 journals `coverage_excluded` 0 and
+from the scan. They were not: every suggestion scan from 2026-11-02 to 2026-12-01 journals `coverage_excluded` 0 and
 `insufficient` 0 with all 177 names scanned, so a name with a timed-out read was scanned on unrecorded yfinance
-bars. Replaying the TREND_PULLBACK rule on the retained Alpaca pages of all 40 suggestion scans from 2026-11-02 to
-2026-12-01 ([thin days](native-supply-thin-days-2026-12-02.md)) gives the same setups, name for name, as each scan's
-`Found setup` log lines. So in this window the fallback changed no setup and no card; its cost was the journal
-recording `alpaca:sip` for frames that came from yfinance.
+bars. Replaying the TREND_PULLBACK rule on the retained Alpaca pages of those 40 scans
+([thin days](native-supply-thin-days-2026-12-02.md)) gives the same 118 setups, name for name, as the scans' `Found
+setup` log lines. One of those setups had a timed-out read: PRGO on 2026-11-25 PM (a 10.2 s hourly read). The scan
+found it on the yfinance frame too, and `concurrent_positions` then refused it. So in this window the fallback
+changed no setup and no card; its cost was the journal recording `alpaca:sip` for frames that came from yfinance.
 
 ## The fix
 

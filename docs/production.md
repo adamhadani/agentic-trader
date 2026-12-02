@@ -1871,7 +1871,7 @@ read is several pages, so the scan fetcher's pacer counts requests, not reads.
   SDK is about to wait 3 s on and retry. Its message names the status: 429 is a rate limit, and a cluster of them
   means the combined request rate is too high (other workers share the feed); 504 is an Alpaca gateway timeout,
   not our rate. A few per scan are noise. Trading-API GETs log it too (`/v2/orders/…`, `/v2/positions`): eight
-  hit the minute's reconciliation reads at 2026-12-01 10:10 ET, a minute after the WMT stop filled, before the
+  hit the reconciliation reads at 2026-12-01 10:10–10:11 ET, a minute after the WMT stop filled, before the
   status was logged. `scan_bars_unavailable` (WARNING, `contract`) is a contract whose
   daily or hourly read failed; it counts in `funnel.fetch_failed`, as does an evidence-capacity refusal. A
   failed dynamic name never reaches that count: its read is the dynamic block's `fetch_failed` reason (log
