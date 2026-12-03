@@ -229,6 +229,56 @@ def test_sdk_rate_limit_retries_are_each_paced_and_logged(monkeypatch, caplog):
     )
 
 
+def _response(status: int, body: bytes, url: str) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    response.url = url
+    return response
+
+
+@pytest.mark.parametrize("status", [429, 504])
+def test_the_rate_limit_log_names_the_http_status_the_sdk_retried(monkeypatch, caplog, status):
+    # The real SDK raise site: `RetryException` is raised while handling the HTTP error, which carries the status.
+    client = _make_data_client(CountingPacer())
+    replies = [
+        _response(status, b"{}", f"{FAKE_BASE_URL}/v2/stocks/bars"),
+        _response(200, b'{"bars": {}, "next_page_token": null}', f"{FAKE_BASE_URL}/v2/stocks/bars"),
+    ]
+    monkeypatch.setattr(client._session, "request", lambda method, url, **opts: replies.pop(0))
+    monkeypatch.setattr("alpaca.common.rest.time.sleep", lambda seconds: None)
+
+    with caplog.at_level(logging.WARNING):
+        client.get("/stocks/bars", {"symbols": "SPY"})
+
+    limited = [r for r in caplog.records if getattr(r, "event", None) == "alpaca_get_rate_limited"]
+    assert len(limited) == 1
+    message = limited[0].getMessage()
+    assert f"HTTP {status}" in message and "429/504" not in message
+    assert "/v2/stocks/bars" in message and "?" not in message and "SPY" not in message
+
+
+def test_a_rate_limit_without_an_http_response_keeps_the_retry_codes_in_the_log(monkeypatch, caplog):
+    client = _make_data_client(CountingPacer())
+    attempts: list[int] = []
+
+    def fake_parent(self, method, url, opts, retry):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RetryException()
+        return {"bars": {}, "next_page_token": None}
+
+    monkeypatch.setattr(_DATA_PARENT, fake_parent)
+    monkeypatch.setattr("alpaca.common.rest.time.sleep", lambda seconds: None)
+
+    with caplog.at_level(logging.WARNING):
+        client.get("/stocks/bars", {"symbols": "SPY"})
+
+    limited = [r for r in caplog.records if getattr(r, "event", None) == "alpaca_get_rate_limited"]
+    assert len(limited) == 1
+    assert "HTTP 429/504" in limited[0].getMessage()
+
+
 def test_a_429_after_the_last_retry_is_not_logged_as_rate_limited(monkeypatch, caplog):
     pacer = CountingPacer()
     client = _make_data_client(pacer)

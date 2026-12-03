@@ -32,9 +32,16 @@ journal still said `bars.feed: alpaca:sip` for the whole scan, and the fallback 
 
 ## Impact
 
-0 of 32 signals and 0 of 129 journaled candidates since 2026-11-09 had a timed-out read in their scan, where about
-8 would be expected by chance. This fits yfinance frames failing the coverage gate: the names were quietly lost
-from the scan, not mis-carded, a supply loss of about 3–15 names per scan.
+No sent card (0 of 32) and no journaled candidate (0 of 129) since 2026-11-09 had a read that timed out.
+
+**Correction (2026-12-02).** This section first said the affected names failed the coverage gate and were lost
+from the scan. They were not: every suggestion scan from 2026-11-02 to 2026-12-01 journals `coverage_excluded` 0 and
+`insufficient` 0 with all 177 names scanned, so a name with a timed-out read was scanned on unrecorded yfinance
+bars. Replaying the TREND_PULLBACK rule on the retained Alpaca pages of those 40 scans
+([thin days](native-supply-thin-days-2026-12-02.md)) gives the same 118 setups, name for name, as the scans' `Found
+setup` log lines. One of those setups had a timed-out read: PRGO on 2026-11-25 PM (a 10.2 s hourly read). The scan
+found it on the yfinance frame too, and `concurrent_positions` then refused it. So in this window the fallback
+changed no setup and no card; its cost was the journal recording `alpaca:sip` for frames that came from yfinance.
 
 ## The fix
 
@@ -56,7 +63,8 @@ from the scan, not mis-carded, a supply loss of about 3–15 names per scan.
   coverage exclusion); a dynamic name is excluded with the reason `fetch_failed` (not `coverage` or
   `insufficient_bars`) and the same log, counting in `funnel.dynamic_excluded`.
 - **Evidence.** Every candidate records `bars_feed` (`1d`, `1h`, `15m`; null when no feed is recorded). Each
-  rate-limited GET logs `alpaca_get_rate_limited` with the URL path only.
+  rate-limited GET logs `alpaca_get_rate_limited` with the URL path and, since 2026-12-02, the HTTP status the SDK
+  is retrying (429 or 504).
 
 ## Side effects
 

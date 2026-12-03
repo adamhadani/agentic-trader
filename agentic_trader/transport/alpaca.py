@@ -70,7 +70,7 @@ class BoundedTransport:
             self._response_observer.reset(token)
 
     def _attempt(self, method: str, url: str, opts: dict, retry: int, *, is_get: bool) -> tuple[datetime, dict]:
-        """One HTTP attempt: paced for GETs, SDK rate-limit retries logged (path only).
+        """One HTTP attempt: paced for GETs, SDK 429/504 retries logged (URL path and status only).
 
         Returns the request's start, taken after the pacer wait so page evidence never
         includes queueing, with the parsed response.
@@ -80,10 +80,14 @@ class BoundedTransport:
         requested = datetime.now(UTC)
         try:
             return requested, super()._one_request(method, url, opts, retry)  # type: ignore[misc]
-        except RetryException:
+        except RetryException as exc:
+            # The SDK raises it while handling the HTTP error, so the error's response names the status
+            # it is retrying (a 429 rate limit or a 504 gateway timeout); without one, name both codes.
+            status = getattr(getattr(exc.__context__, "response", None), "status_code", None)
             logger.warning(
-                "Alpaca GET %s rate-limited (HTTP 429/504); the SDK waits and retries",
+                "Alpaca GET %s returned HTTP %s; the SDK waits and retries",
                 urlsplit(url).path,
+                status if status is not None else "429/504",
                 extra={"event": "alpaca_get_rate_limited"},
             )
             raise
