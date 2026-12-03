@@ -68,6 +68,7 @@ net of a beta-matched SPY; `cards outcomes`, 90 days to 2026-11-25), so more car
 themselves.
 
 - **Accept.** The desk's main strategy rests in rising tapes, and catalog cards arrive around events.
+  **Operator decision (2026-12-03): accept.** No supply change is planned.
 - **A second setup for up-tapes, or a shallower dip.** Either is a strategy or gate change. It needs a
   predeclared research read on replayed history, judged net of a beta-matched SPY, with its ledger row before it
   reads.
