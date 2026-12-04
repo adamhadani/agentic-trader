@@ -95,15 +95,17 @@ async def test_reconcile_reads_the_root_every_pass_and_sees_a_tail_fill(alpaca_h
     tail = venue.orders[ids[-1]]
     pos = _position(venue)
     assert await broker.reconcile_positions([pos]) == []
+    venue.calls.clear()
     tail.update(status="filled", filled_qty="10", filled_avg_price="96", filled_at=datetime.now(UTC).isoformat())
     events = await broker.reconcile_positions([pos])
     assert len(events) == 1
     assert events[0].broker_order_id == tail["id"]
     assert events[0].exit_reason == ExitReason.STOP_LOSS
+    assert _reads(venue, ids[1:-1]) == 0
     root_reads = [
         query for method, path, query, _ in venue.calls if method == "GET" and path == f"/v2/orders/{venue.entry['id']}"
     ]
-    assert root_reads == [{"nested": ["True"]}] * 2
+    assert root_reads == [{"nested": ["True"]}]
 
 
 async def test_canceled_tail_is_read_on_every_pass(alpaca_http, broker_order_payload):
@@ -185,3 +187,26 @@ async def test_hop_reads_request_nested_orders(alpaca_http, broker_order_payload
     queries = [query for method, path, query, _ in venue.calls if method == "GET" and path in hop_paths]
     assert queries
     assert all(query == {"nested": ["True"]} for query in queries)
+
+
+async def test_modify_order_stop_read_back_requests_nested_orders(alpaca_http):
+    venue, broker = alpaca_http
+    venue.replacement_status = "held"
+    result = await broker.modify_order_stop(order_id=venue.stop["id"], symbol="SPY", new_stop_price=97.0)
+    assert result.success
+    reads = [
+        query
+        for method, path, query, _ in venue.calls
+        if method == "GET" and path.startswith("/v2/orders/") and path != f"/v2/orders/{venue.stop['id']}"
+    ]
+    assert reads
+    assert all(query == {"nested": ["True"]} for query in reads)
+
+
+async def test_manual_exit_read_in_reconcile_requests_nested_orders(alpaca_http, broker_order_payload):
+    venue, broker = alpaca_http
+    manual = broker_order_payload(type="stop", side="sell", symbol="SPY", status="canceled", order_class="simple")
+    venue.orders[manual["id"]] = manual
+    await broker.reconcile_positions([{**_position(venue), "broker_exit_order_id": manual["id"]}])
+    queries = [q for method, path, q, _ in venue.calls if method == "GET" and path == f"/v2/orders/{manual['id']}"]
+    assert queries == [{"nested": ["True"]}]

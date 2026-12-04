@@ -1270,7 +1270,11 @@ class AlpacaBroker(BaseBroker):
                 candidates = list(self._field(entry, "legs", []) or [])
                 manual_id = pos.get("broker_exit_order_id")
                 if manual_id and self.client:
-                    candidates.append(await asyncio.to_thread(self.client.get_order_by_id, manual_id))
+                    candidates.append(
+                        await asyncio.to_thread(
+                            self.client.get_order_by_id, manual_id, GetOrderByIdRequest(nested=True)
+                        )
+                    )
                 side = (
                     AlpacaOrderSide.SELL.value
                     if str(pos["direction"]).upper() == Direction.LONG
@@ -1542,7 +1546,9 @@ class AlpacaBroker(BaseBroker):
                 deadline = time.monotonic() + self.config.execution.stop_replace_timeout_seconds
                 # Always read back, even when the POST/PATCH response claims a working state.
                 while True:
-                    stop = await asyncio.to_thread(self.client.get_order_by_id, str(self._field(stop, "id")))
+                    stop = await asyncio.to_thread(
+                        self.client.get_order_by_id, str(self._field(stop, "id")), GetOrderByIdRequest(nested=True)
+                    )
                     stop = await self._current_stop(stop, clean_symbol, side)
                     status = self._enum(stop, "status")
                     if status in working and math.isclose(
