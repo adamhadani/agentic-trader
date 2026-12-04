@@ -1204,6 +1204,13 @@ replacement preserves the previous local stop and original thesis/risk. Review
 `execution.stop_replace_timeout_seconds` defaults to 10 seconds. Native bracket
 fills and minute reconciliation continue independently of Telegram response delivery.
 
+Alpaca's trading API allows 200 requests a minute; a 429 is logged as the
+`alpaca_get_rate_limited` event. Replaced orders never change, so the adapter keeps
+them in an in-process LRU memo (`ALPACA_REPLACED_ORDER_MEMO_SIZE`, 4096): a stop chain
+costs one read of its live tail per walk, and nested parents are still read every pass.
+After a restart the memo is empty, so the first walk reads every hop once. See
+[trading-API order reads](trading-api-order-reads-2026-12-04.md).
+
 See [Alpaca contract review and integration coverage](alpaca-integration-review.md).
 
 ### Repeated trailing-stop notices

@@ -382,6 +382,9 @@ class CalendarStatus(StrEnum):
 
 ALPACA_MAX_ORDERS_PER_PAGE = 500
 ALPACA_MAX_REPLACEMENT_CHAIN = 100
+# Replaced orders are immutable; the Alpaca adapter remembers this many in-process (LRU) so a stop chain costs
+# one read of its live tail per walk instead of one per hop (trading-API limit: 200 requests a minute).
+ALPACA_REPLACED_ORDER_MEMO_SIZE = 4096
 BROKER_QUANTITY_TOLERANCE = 1e-6
 BROKER_PRICE_TOLERANCE = 1e-8
 # Alpaca reports an order's filled_avg_price and a position's avg_entry_price each at six decimals, and a

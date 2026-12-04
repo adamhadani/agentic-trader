@@ -3,6 +3,7 @@ import contextlib
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -52,6 +53,7 @@ from agentic_trader.config import AppConfig
 from agentic_trader.constants import (
     ALPACA_MAX_ORDERS_PER_PAGE,
     ALPACA_MAX_REPLACEMENT_CHAIN,
+    ALPACA_REPLACED_ORDER_MEMO_SIZE,
     BROKER_CLOCK_SKEW_TOLERANCE_SECONDS,
     BROKER_COST_BASIS_TOLERANCE,
     BROKER_PRICE_TOLERANCE,
@@ -96,6 +98,7 @@ class AlpacaBroker(BaseBroker):
         data_client: StockHistoricalDataClient | None = None,
     ):
         self.config = config
+        self._replaced_orders: OrderedDict[str, Any] = OrderedDict()
         self.is_paper = getattr(config, "alpaca_paper", True)
         self.api_key = getattr(config, "alpaca_api_key", None)
         self.api_secret = getattr(config, "alpaca_api_secret", None)
@@ -649,6 +652,7 @@ class AlpacaBroker(BaseBroker):
         observations: dict[str, OrderObservation] = {}
 
         def collect(order: Any, parent: str | None = None) -> None:
+            self._remember_replaced(order)
             obs = self._observation(order, parent=parent)
             observations[obs.order_id] = obs
             for leg in self._field(order, "legs") or []:
@@ -700,9 +704,11 @@ class AlpacaBroker(BaseBroker):
             if len(seen) >= self.config.execution.journal_max_pages * ALPACA_MAX_ORDERS_PER_PAGE:
                 raise ValueError("Order reference traversal limit reached")
             seen.add(order_id)
-            exact_order = await asyncio.to_thread(
-                self.client.get_order_by_id, order_id, GetOrderByIdRequest(nested=True)
-            )
+            exact_order = self._remembered_order(order_id)
+            if exact_order is None:
+                exact_order = await asyncio.to_thread(
+                    self.client.get_order_by_id, order_id, GetOrderByIdRequest(nested=True)
+                )
             collect(exact_order)
             pending.extend(
                 obs.replaced_by for obs in observations.values() if obs.replaced_by and obs.replaced_by not in seen
@@ -1430,6 +1436,7 @@ class AlpacaBroker(BaseBroker):
         seen: set[str] = set()
         identity_fields = ("symbol", "side", "type")
         expected = tuple(self._enum(order, field) for field in identity_fields)
+        self._remember_replaced(order)
         for _ in range(ALPACA_MAX_REPLACEMENT_CHAIN):
             identity = str(self._field(order, "id"))
             if identity in seen:
@@ -1440,10 +1447,39 @@ class AlpacaBroker(BaseBroker):
             next_id = self._field(order, "replaced_by")
             if not next_id:
                 return order
-            order = await asyncio.to_thread(self.client.get_order_by_id, str(next_id))
+            remembered = self._remembered_order(str(next_id))
+            if remembered is not None:
+                order = remembered
+            else:
+                order = await asyncio.to_thread(
+                    self.client.get_order_by_id, str(next_id), GetOrderByIdRequest(nested=True)
+                )
             if str(self._field(order, "id")) != str(next_id):
                 raise ValueError("Broker replacement ID mismatch")
+            self._remember_replaced(order)
         raise ValueError("Broker replacement chain exceeds verification limit")
+
+    def _remember_replaced(self, order: Any) -> None:
+        """Remember an immutable replaced leaf (no legs, known successor); ignore everything else."""
+        order_id = self._field(order, "id")
+        if (
+            not order_id
+            or self._enum(order, "status") != AlpacaOrderStatus.REPLACED.value
+            or not self._field(order, "replaced_by")
+            or self._field(order, "legs")
+        ):
+            return
+        key = str(order_id)
+        self._replaced_orders[key] = order
+        self._replaced_orders.move_to_end(key)
+        while len(self._replaced_orders) > ALPACA_REPLACED_ORDER_MEMO_SIZE:
+            self._replaced_orders.popitem(last=False)
+
+    def _remembered_order(self, order_id: str) -> Any | None:
+        order = self._replaced_orders.get(order_id)
+        if order is not None:
+            self._replaced_orders.move_to_end(order_id)
+        return order
 
     async def _current_stop(self, order: Any, symbol: str, side: str) -> Any:
         order = await self._current_order(order)

@@ -128,6 +128,8 @@ keys, frozen migrations, mathematical identities and explicit test examples inta
    Keep a notice for **every** confirmed trailing-stop change (operator preference,
    September 16). Frequent distinct ratchets are expected; correlate exact stop,
    outbox and Telegram request evidence before diagnosing duplicates.
+   A `replaced` order is immutable: the Alpaca adapter remembers it in-process (LRU-bounded,
+   `ALPACA_REPLACED_ORDER_MEMO_SIZE`), and live tails and nested parents are always read.
 4. **Reports:** CLI/Telegram positions share one broker snapshot. `/perf` separates
    reconciled account activities from tracked full-close statistics. Decimal cash,
    inventory, account binding and broker cost basis govern account totals; unknown,
