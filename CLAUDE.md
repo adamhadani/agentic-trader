@@ -67,7 +67,8 @@ keys, frozen migrations, mathematical identities and explicit test examples inta
    `submitting`; never expire or replay a broker submission. Unknown outcomes halt
    new risk and recover by exact client ID, including after a 404. Alpaca admission
    requires fresh journaled account drawdown (an import torn by a fill is read again, GETs only, up to
-   `accounting.import_attempts` reads in all, and only the last read commits); every tier shares its cap. Final
+   `accounting.import_attempts` reads in all, and only the last read commits); an entry capture torn by broker state moving (a sibling fill) is captured again, GETs only, up to
+   `execution.entry_capture_attempts` captures, and only a coherent capture admits; every tier shares its cap. Final
    submission re-reads fresh account risk under the ledger lock, rechecks the lease after the wait and
    re-assesses capacity on that observation; a refresh since preflight is not refused (`risk_fingerprint` is the
    snapshot used, `preflight_risk_fingerprint` the preflight's). Rejected/unfilled

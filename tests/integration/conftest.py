@@ -287,6 +287,7 @@ def alpaca_http(app_config, request):
     broker = AlpacaBroker(app_config, client=client, data_client=data_client)
     broker._connected = True
     app_config.execution.close_cancel_poll_seconds = 0.001
+    app_config.execution.entry_capture_retry_delay_seconds = 0
     app_config.execution.close_cancel_timeout_seconds = 0.1
     app_config.execution.stop_replace_timeout_seconds = 0.1
     app_config.trailing_stop.enabled = False

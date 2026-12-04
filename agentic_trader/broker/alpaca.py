@@ -79,6 +79,14 @@ logger = logging.getLogger(__name__)
 ENTRY_EVIDENCE_TIMESTAMP_TOLERANCE = timedelta(milliseconds=1)
 
 
+class _EntryCaptureTorn(ValueError):
+    """An entry capture that read across a broker change; the capture is read again."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
 class _CloseRefused(ValueError):
     """A validated close-safety explanation that is safe to show to the operator."""
 
@@ -391,6 +399,21 @@ class AlpacaBroker(BaseBroker):
         return True
 
     @staticmethod
+    def _entry_conflict_fields(first: OrderObservation, second: OrderObservation) -> list[str]:
+        """Names of the fields on which two reads of one order disagree (for the conflict log)."""
+        timestamps = ("updated_at", "submitted_at", "filled_at")
+        exclude = {"parent_order_id", *timestamps}
+        before, after = first.model_dump(exclude=exclude), second.model_dump(exclude=exclude)
+        fields = {name for name in before if before[name] != after[name]}
+        for name in timestamps:
+            a, b = getattr(first, name), getattr(second, name)
+            if (a is None) != (b is None) or (a is not None and abs(a - b) > ENTRY_EVIDENCE_TIMESTAMP_TOLERANCE):
+                fields.add(name)
+        if first.parent_order_id and second.parent_order_id and first.parent_order_id != second.parent_order_id:
+            fields.add("parent_order_id")
+        return sorted(fields)
+
+    @staticmethod
     def _entry_decimal(value: Any) -> Decimal:
         try:
             number = Decimal(str(value))
@@ -513,7 +536,16 @@ class AlpacaBroker(BaseBroker):
                     if not self._same_entry_order(previous, observation) or (
                         previous.parent_order_id and parent and previous.parent_order_id != parent
                     ):
-                        raise ValueError("Conflicting duplicate entry order evidence")
+                        conflict = observation.model_copy(update={"parent_order_id": parent})
+                        logger.warning(
+                            "Entry order evidence conflicts between reads",
+                            extra={
+                                "event": "entry_order_evidence_conflict",
+                                "order_id": observation.order_id,
+                                "fields": self._entry_conflict_fields(previous, conflict),
+                            },
+                        )
+                        raise _EntryCaptureTorn("Conflicting duplicate entry order evidence", "duplicate")
                     if previous.parent_order_id:
                         observation = previous
                 observations[observation.order_id] = observation
@@ -563,16 +595,31 @@ class AlpacaBroker(BaseBroker):
             raise ValueError("Incomplete or invalid entry asset evidence") from exc
         if asset.symbol != request.symbol or asset.asset_class != "us_equity":
             raise ValueError("Broker returned a different entry asset")
-        account_before = await self._entry_account()
-        _, inventory_before = await self._entry_positions()
-        orders_before = await self._entry_orders(entry_order_ids)
-        positions, inventory = await self._entry_positions()
-        orders = await self._entry_orders(entry_order_ids)
-        account = await self._entry_account()
-        if account_before.inventory_identity() != account.inventory_identity():
-            raise ValueError("Account restrictions or cash changed during entry capture")
-        if inventory_before != inventory or orders_before != orders:
-            raise ValueError("Broker inventory or orders changed during entry capture")
+        attempts = self.config.execution.entry_capture_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                account_before = await self._entry_account()
+                _, inventory_before = await self._entry_positions()
+                orders_before = await self._entry_orders(entry_order_ids)
+                positions, inventory = await self._entry_positions()
+                orders = await self._entry_orders(entry_order_ids)
+                account = await self._entry_account()
+                if account_before.inventory_identity() != account.inventory_identity():
+                    raise _EntryCaptureTorn("Account restrictions or cash changed during entry capture", "account")
+                if inventory_before != inventory:
+                    raise _EntryCaptureTorn("Broker inventory or orders changed during entry capture", "inventory")
+                if orders_before != orders:
+                    raise _EntryCaptureTorn("Broker inventory or orders changed during entry capture", "orders")
+            except _EntryCaptureTorn as exc:
+                if attempt == attempts:
+                    raise ValueError(str(exc)) from exc
+                logger.info(
+                    "Entry capture read across a broker change; re-reading",
+                    extra={"event": "entry_capture_retried", "attempt": attempt, "torn": exc.kind},
+                )
+                await asyncio.sleep(self.config.execution.entry_capture_retry_delay_seconds)
+            else:
+                break
         if self.data_client is None:
             self.data_client = BoundedStockDataClient(
                 self.api_key, self.api_secret, request_timeout=self.config.execution.broker_request_timeout_seconds

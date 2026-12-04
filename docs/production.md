@@ -2036,6 +2036,18 @@ Missing funding, current borrow status or exact working protection refuses new r
 An unrelated order or partially reconciled fill requires review, not a blind retry.
 Use retained entry result/submission evidence and the existing outbox to diagnose it.
 
+Admission captures account, positions and orders twice and refuses if anything moved
+between the reads. A sibling entry filling inside that window used to refuse the entry
+(2026-12-03, `Conflicting duplicate entry order evidence`). A torn capture is now read
+again, GETs only, up to `execution.entry_capture_attempts` (3) captures, 1 s apart
+(`entry_capture_retry_delay_seconds`); only a coherent capture admits. The log line
+`entry_capture_retried` marks each re-read with its `torn` kind (`account`, `inventory`,
+`orders` or `duplicate`), and `entry_order_evidence_conflict` names the order and the
+differing `fields` of a duplicate conflict. A final `Conflicting duplicate entry order
+evidence` or `... changed during entry capture` refusal means the reads ran out while the
+broker was still moving; the entry is not attempted again automatically. Any other
+capture error is not retried.
+
 Deployment verification checks passive readiness, current revision, broker positions,
 protection and Telegram polling/menu registration. It does not submit a test trade.
 A closed regular session prevents live entry preflight; loopback SDK and disposable
