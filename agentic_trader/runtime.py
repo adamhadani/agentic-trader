@@ -82,6 +82,11 @@ class RuntimeLogFormatter(logging.Formatter):
             "realized_pnl",
             "quantity",
             "strategy",
+            "attempt",
+            "torn",
+            "order_id",
+            "fields",
+            "path",
         ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)

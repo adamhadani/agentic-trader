@@ -1204,6 +1204,14 @@ replacement preserves the previous local stop and original thesis/risk. Review
 `execution.stop_replace_timeout_seconds` defaults to 10 seconds. Native bracket
 fills and minute reconciliation continue independently of Telegram response delivery.
 
+Alpaca's trading API allows 200 requests a minute; a 429 is logged as the
+`alpaca_get_rate_limited` event (it marks a 429 or 504 GET retry, and data-API GETs
+log it too; trading-API load shows in the `/v2/orders…` paths). Replaced orders never change, so the adapter keeps
+them in an in-process LRU memo (`ALPACA_REPLACED_ORDER_MEMO_SIZE`, 4096): a stop chain
+costs one read of its live tail per walk, and nested parents are still read every pass.
+After a restart the memo is empty, so the first walk reads every hop once. See
+[trading-API order reads](trading-api-order-reads-2026-12-04.md).
+
 See [Alpaca contract review and integration coverage](alpaca-integration-review.md).
 
 ### Repeated trailing-stop notices
@@ -2028,6 +2036,21 @@ evidence defaults to a 30-second age from the first read.
 Missing funding, current borrow status or exact working protection refuses new risk.
 An unrelated order or partially reconciled fill requires review, not a blind retry.
 Use retained entry result/submission evidence and the existing outbox to diagnose it.
+
+Admission captures account, positions and orders twice and refuses if account restrictions, or
+cash, inventory or orders, moved between the reads (marks, equity and buying power may move). A sibling entry filling inside that window used to refuse the entry
+(2026-12-03, `Conflicting duplicate entry order evidence`). A torn capture is now read
+again, GETs only, up to `execution.entry_capture_attempts` (3) captures, 1 s apart
+(`execution.entry_capture_retry_delay_seconds`); only a coherent capture admits. Retries only age
+the evidence, so the binding limit is `entry_evidence_max_age_seconds` (30 s), tighter than the
+60 s lease. The log line
+`entry_capture_retried` marks each re-read with its `torn` kind (`account`, `inventory`,
+`orders` or `duplicate`), and `entry_order_evidence_conflict` names the order and the
+differing `fields` of a duplicate conflict; a conflict whose `fields` include `parent_order_id` is
+structural (it cannot heal by re-reading): reconcile rather than wait. A final `Conflicting duplicate entry order
+evidence` or `... changed during entry capture` refusal means the reads ran out while the
+broker was still moving; the entry is not attempted again automatically. Any other
+capture error is not retried.
 
 Deployment verification checks passive readiness, current revision, broker positions,
 protection and Telegram polling/menu registration. It does not submit a test trade.

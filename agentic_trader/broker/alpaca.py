@@ -3,6 +3,7 @@ import contextlib
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -52,6 +53,7 @@ from agentic_trader.config import AppConfig
 from agentic_trader.constants import (
     ALPACA_MAX_ORDERS_PER_PAGE,
     ALPACA_MAX_REPLACEMENT_CHAIN,
+    ALPACA_REPLACED_ORDER_MEMO_SIZE,
     BROKER_CLOCK_SKEW_TOLERANCE_SECONDS,
     BROKER_COST_BASIS_TOLERANCE,
     BROKER_PRICE_TOLERANCE,
@@ -77,6 +79,14 @@ logger = logging.getLogger(__name__)
 ENTRY_EVIDENCE_TIMESTAMP_TOLERANCE = timedelta(milliseconds=1)
 
 
+class _EntryCaptureTorn(ValueError):
+    """An entry capture that read across a broker change; the capture is read again."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
 class _CloseRefused(ValueError):
     """A validated close-safety explanation that is safe to show to the operator."""
 
@@ -96,6 +106,7 @@ class AlpacaBroker(BaseBroker):
         data_client: StockHistoricalDataClient | None = None,
     ):
         self.config = config
+        self._replaced_orders: OrderedDict[str, Any] = OrderedDict()
         self.is_paper = getattr(config, "alpaca_paper", True)
         self.api_key = getattr(config, "alpaca_api_key", None)
         self.api_secret = getattr(config, "alpaca_api_secret", None)
@@ -388,6 +399,21 @@ class AlpacaBroker(BaseBroker):
         return True
 
     @staticmethod
+    def _entry_conflict_fields(first: OrderObservation, second: OrderObservation) -> list[str]:
+        """Names of the fields on which two reads of one order disagree (for the conflict log)."""
+        timestamps = ("updated_at", "submitted_at", "filled_at")
+        exclude = {"parent_order_id", *timestamps}
+        before, after = first.model_dump(exclude=exclude), second.model_dump(exclude=exclude)
+        fields = {name for name in before if before[name] != after[name]}
+        for name in timestamps:
+            a, b = getattr(first, name), getattr(second, name)
+            if (a is None) != (b is None) or (a is not None and abs(a - b) > ENTRY_EVIDENCE_TIMESTAMP_TOLERANCE):
+                fields.add(name)
+        if first.parent_order_id and second.parent_order_id and first.parent_order_id != second.parent_order_id:
+            fields.add("parent_order_id")
+        return sorted(fields)
+
+    @staticmethod
     def _entry_decimal(value: Any) -> Decimal:
         try:
             number = Decimal(str(value))
@@ -510,7 +536,15 @@ class AlpacaBroker(BaseBroker):
                     if not self._same_entry_order(previous, observation) or (
                         previous.parent_order_id and parent and previous.parent_order_id != parent
                     ):
-                        raise ValueError("Conflicting duplicate entry order evidence")
+                        logger.warning(
+                            "Entry order evidence conflicts between reads",
+                            extra={
+                                "event": "entry_order_evidence_conflict",
+                                "order_id": observation.order_id,
+                                "fields": self._entry_conflict_fields(previous, observation),
+                            },
+                        )
+                        raise _EntryCaptureTorn("Conflicting duplicate entry order evidence", "duplicate")
                     if previous.parent_order_id:
                         observation = previous
                 observations[observation.order_id] = observation
@@ -560,16 +594,31 @@ class AlpacaBroker(BaseBroker):
             raise ValueError("Incomplete or invalid entry asset evidence") from exc
         if asset.symbol != request.symbol or asset.asset_class != "us_equity":
             raise ValueError("Broker returned a different entry asset")
-        account_before = await self._entry_account()
-        _, inventory_before = await self._entry_positions()
-        orders_before = await self._entry_orders(entry_order_ids)
-        positions, inventory = await self._entry_positions()
-        orders = await self._entry_orders(entry_order_ids)
-        account = await self._entry_account()
-        if account_before.inventory_identity() != account.inventory_identity():
-            raise ValueError("Account restrictions or cash changed during entry capture")
-        if inventory_before != inventory or orders_before != orders:
-            raise ValueError("Broker inventory or orders changed during entry capture")
+        attempts = self.config.execution.entry_capture_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                account_before = await self._entry_account()
+                _, inventory_before = await self._entry_positions()
+                orders_before = await self._entry_orders(entry_order_ids)
+                positions, inventory = await self._entry_positions()
+                orders = await self._entry_orders(entry_order_ids)
+                account = await self._entry_account()
+                if account_before.inventory_identity() != account.inventory_identity():
+                    raise _EntryCaptureTorn("Account restrictions or cash changed during entry capture", "account")
+                if inventory_before != inventory:
+                    raise _EntryCaptureTorn("Broker inventory or orders changed during entry capture", "inventory")
+                if orders_before != orders:
+                    raise _EntryCaptureTorn("Broker inventory or orders changed during entry capture", "orders")
+            except _EntryCaptureTorn as exc:
+                if attempt == attempts:
+                    raise ValueError(str(exc)) from exc
+                logger.info(
+                    "Entry capture read across a broker change; re-reading",
+                    extra={"event": "entry_capture_retried", "attempt": attempt, "torn": exc.kind},
+                )
+                await asyncio.sleep(self.config.execution.entry_capture_retry_delay_seconds)
+            else:
+                break
         if self.data_client is None:
             self.data_client = BoundedStockDataClient(
                 self.api_key, self.api_secret, request_timeout=self.config.execution.broker_request_timeout_seconds
@@ -649,6 +698,7 @@ class AlpacaBroker(BaseBroker):
         observations: dict[str, OrderObservation] = {}
 
         def collect(order: Any, parent: str | None = None) -> None:
+            self._remember_replaced(order)
             obs = self._observation(order, parent=parent)
             observations[obs.order_id] = obs
             for leg in self._field(order, "legs") or []:
@@ -700,9 +750,11 @@ class AlpacaBroker(BaseBroker):
             if len(seen) >= self.config.execution.journal_max_pages * ALPACA_MAX_ORDERS_PER_PAGE:
                 raise ValueError("Order reference traversal limit reached")
             seen.add(order_id)
-            exact_order = await asyncio.to_thread(
-                self.client.get_order_by_id, order_id, GetOrderByIdRequest(nested=True)
-            )
+            exact_order = self._remembered_order(order_id)
+            if exact_order is None:
+                exact_order = await asyncio.to_thread(
+                    self.client.get_order_by_id, order_id, GetOrderByIdRequest(nested=True)
+                )
             collect(exact_order)
             pending.extend(
                 obs.replaced_by for obs in observations.values() if obs.replaced_by and obs.replaced_by not in seen
@@ -1264,7 +1316,11 @@ class AlpacaBroker(BaseBroker):
                 candidates = list(self._field(entry, "legs", []) or [])
                 manual_id = pos.get("broker_exit_order_id")
                 if manual_id and self.client:
-                    candidates.append(await asyncio.to_thread(self.client.get_order_by_id, manual_id))
+                    candidates.append(
+                        await asyncio.to_thread(
+                            self.client.get_order_by_id, manual_id, GetOrderByIdRequest(nested=True)
+                        )
+                    )
                 side = (
                     AlpacaOrderSide.SELL.value
                     if str(pos["direction"]).upper() == Direction.LONG
@@ -1425,11 +1481,16 @@ class AlpacaBroker(BaseBroker):
         return round(value, 2 if value >= 1 else 4)
 
     async def _current_order(self, order: Any) -> Any:
-        """Follow exact broker replacement links; verify ownership at every hop."""
+        """Follow exact broker replacement links; verify ownership at every hop.
+
+        Memo inputs must come from a ``nested=True`` read, a leg of a nested object or a nested
+        listing: a non-nested read cannot prove an order is a leaf.
+        """
         assert self.client
         seen: set[str] = set()
         identity_fields = ("symbol", "side", "type")
         expected = tuple(self._enum(order, field) for field in identity_fields)
+        self._remember_replaced(order)
         for _ in range(ALPACA_MAX_REPLACEMENT_CHAIN):
             identity = str(self._field(order, "id"))
             if identity in seen:
@@ -1440,10 +1501,43 @@ class AlpacaBroker(BaseBroker):
             next_id = self._field(order, "replaced_by")
             if not next_id:
                 return order
-            order = await asyncio.to_thread(self.client.get_order_by_id, str(next_id))
+            remembered = self._remembered_order(str(next_id))
+            if remembered is not None:
+                order = remembered
+            else:
+                order = await asyncio.to_thread(
+                    self.client.get_order_by_id, str(next_id), GetOrderByIdRequest(nested=True)
+                )
             if str(self._field(order, "id")) != str(next_id):
                 raise ValueError("Broker replacement ID mismatch")
+            self._remember_replaced(order)
         raise ValueError("Broker replacement chain exceeds verification limit")
+
+    def _remember_replaced(self, order: Any) -> None:
+        """Remember an immutable replaced leaf (no legs, known successor); ignore everything else.
+
+        The order must come from a ``nested=True`` read, a leg of a nested object or a nested
+        listing: a non-nested read cannot prove an order is a leaf.
+        """
+        order_id = self._field(order, "id")
+        if (
+            not order_id
+            or self._enum(order, "status") != AlpacaOrderStatus.REPLACED.value
+            or not self._field(order, "replaced_by")
+            or self._field(order, "legs")
+        ):
+            return
+        key = str(order_id)
+        self._replaced_orders[key] = order
+        self._replaced_orders.move_to_end(key)
+        while len(self._replaced_orders) > ALPACA_REPLACED_ORDER_MEMO_SIZE:
+            self._replaced_orders.popitem(last=False)
+
+    def _remembered_order(self, order_id: str) -> Any | None:
+        order = self._replaced_orders.get(order_id)
+        if order is not None:
+            self._replaced_orders.move_to_end(order_id)
+        return order
 
     async def _current_stop(self, order: Any, symbol: str, side: str) -> Any:
         order = await self._current_order(order)
@@ -1506,7 +1600,9 @@ class AlpacaBroker(BaseBroker):
                 deadline = time.monotonic() + self.config.execution.stop_replace_timeout_seconds
                 # Always read back, even when the POST/PATCH response claims a working state.
                 while True:
-                    stop = await asyncio.to_thread(self.client.get_order_by_id, str(self._field(stop, "id")))
+                    stop = await asyncio.to_thread(
+                        self.client.get_order_by_id, str(self._field(stop, "id")), GetOrderByIdRequest(nested=True)
+                    )
                     stop = await self._current_stop(stop, clean_symbol, side)
                     status = self._enum(stop, "status")
                     if status in working and math.isclose(

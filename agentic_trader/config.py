@@ -939,6 +939,11 @@ class ExecutionConfig(BaseModel):
     journal_history_days: int = Field(default=7, ge=1, le=90)
     journal_max_pages: int = Field(default=20, ge=1, le=100)
     entry_preflight_lease_seconds: float = Field(default=60, gt=0, le=300)
+    # An entry capture torn by broker state moving (a sibling fill) is read again, GETs only; the
+    # worst case sleeps 2 x 3 s; the binding limit is the 30 s entry_evidence_max_age_seconds (the
+    # lease, 60 s, is looser), which the first read starts and retries only age.
+    entry_capture_attempts: int = Field(default=3, ge=1, le=3)
+    entry_capture_retry_delay_seconds: float = Field(default=1.0, ge=0, le=3, allow_inf_nan=False)
     entry_queue_max_age_seconds: float = Field(default=120, gt=0)
     signal_max_age_seconds: float = Field(default=14400, gt=0)
     entry_quote_max_age_seconds: float = Field(default=120, gt=0, le=300, allow_inf_nan=False)

@@ -1,7 +1,8 @@
 """Entry admission evidence through real SDK serialization and loopback HTTP."""
 
+import logging
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -114,6 +115,7 @@ async def test_borrow_status_is_current_wire_evidence_not_legacy_boolean_fallbac
 @pytest.mark.parametrize("field", ["id", "cash", "multiplier", "shorting_enabled"])
 async def test_account_changes_during_book_capture_refuse_without_retry(alpaca_http, entry_request, field):
     venue, broker = alpaca_http
+    broker.config.execution.entry_capture_attempts = 1  # a single capture: the tear refuses
     account_reads = 0
 
     def override(method, path, query, body):
@@ -155,6 +157,7 @@ async def test_changing_market_marks_preserve_both_funding_observations(alpaca_h
 @pytest.mark.parametrize("field,value", [("qty", "9"), ("cost_basis", "999"), ("side", "short")])
 async def test_inventory_changes_during_capture_refuse(alpaca_http, entry_request, field, value):
     venue, broker = alpaca_http
+    broker.config.execution.entry_capture_attempts = 1  # a single capture: the tear refuses
     position_reads = 0
 
     def override(method, path, query, body):
@@ -229,6 +232,7 @@ async def test_invalid_quotes_are_not_replaced_with_last_trade(alpaca_http, entr
 @pytest.mark.parametrize("kind", ["positions", "orders"])
 async def test_missing_or_changed_book_cannot_be_hidden_by_stable_account(alpaca_http, entry_request, kind):
     venue, broker = alpaca_http
+    broker.config.execution.entry_capture_attempts = 1  # a single capture: the tear refuses
     reads = 0
 
     def override(method, path, query, body):
@@ -384,3 +388,126 @@ async def test_admission_evidence_follows_a_bounded_multi_hop_replacement_chain(
     final["replaced_by"] = venue.stop["id"]
     with pytest.raises(ValueError, match="[Cc]yclic|replacement chain"):
         await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+
+
+def _open_list_reads(venue):
+    return [
+        call
+        for call in venue.calls
+        if call[0] == "GET" and call[1] == "/v2/orders" and call[2].get("status") != ["all"]
+    ]
+
+
+def _records(caplog, event):
+    return [record for record in caplog.records if getattr(record, "event", None) == event]
+
+
+async def test_capture_torn_by_a_sibling_partial_fill_is_captured_again(alpaca_http, entry_request, caplog):
+    # 2026-12-03: a sibling entry (HD) partially filled inside MTDR's capture; the open list showed
+    # the leg before the fill and the nested root after it. The capture reads again, GETs only.
+    venue, broker = alpaca_http
+    now = datetime.now(UTC)
+    venue.take_profit.update(status="partially_filled", filled_qty="4", updated_at=now.isoformat())
+    stale = {
+        **venue.take_profit,
+        "status": "new",
+        "filled_qty": "0",
+        "updated_at": (now - timedelta(seconds=1)).isoformat(),
+    }
+    lists = 0
+
+    def override(method, path, query, body):
+        nonlocal lists
+        if method == "GET" and path == "/v2/orders" and query.get("status") != ["all"]:
+            lists += 1
+            return 200, [stale] if lists == 1 else [venue.take_profit]
+        return None
+
+    venue.override = override
+    with caplog.at_level(logging.INFO):
+        context = await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+    leg = {order.order_id: order for order in context.orders}[venue.take_profit["id"]]
+    assert leg.status == "partially_filled"
+    assert Decimal(str(leg.filled_quantity)) == 4
+    assert len(_open_list_reads(venue)) == 3
+    assert all(method == "GET" for method, *_ in venue.calls)
+    (retry,) = _records(caplog, "entry_capture_retried")
+    assert (retry.levelno, retry.attempt, retry.torn) == (logging.INFO, 1, "duplicate")
+    (conflict,) = _records(caplog, "entry_order_evidence_conflict")
+    assert conflict.levelno == logging.WARNING
+    assert conflict.order_id == venue.take_profit["id"]
+    assert {"status", "filled_quantity", "updated_at"} <= set(conflict.fields)
+    assert conflict.fields == sorted(conflict.fields)
+
+
+@pytest.mark.parametrize("kind", ["account", "inventory", "orders"])
+async def test_capture_torn_between_reads_is_captured_again(alpaca_http, entry_request, caplog, kind):
+    venue, broker = alpaca_http
+    reads = {"account": 0, "positions": 0, "root": 0}
+
+    def override(method, path, query, body):
+        if method != "GET":
+            return None
+        if kind == "account" and path == "/v2/account":
+            reads["account"] += 1
+            if reads["account"] == 2:
+                venue.account = {**venue.account, "cash": "8000"}
+                return 200, venue.account
+        if kind == "inventory" and path == "/v2/positions":
+            reads["positions"] += 1
+            if reads["positions"] == 2:
+                venue.position = {**venue.position, "qty": "11", "cost_basis": "1100"}
+                return 200, [venue.position]
+        if kind == "orders" and path == f"/v2/orders/{venue.entry['id']}":
+            reads["root"] += 1
+            if reads["root"] == 2:
+                venue.stop.update(status="new", updated_at=(datetime.now(UTC) + timedelta(seconds=1)).isoformat())
+        return None
+
+    venue.override = override
+    with caplog.at_level(logging.INFO):
+        context = await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+    (retry,) = _records(caplog, "entry_capture_retried")
+    assert (retry.attempt, retry.torn) == (1, kind)
+    if kind == "account":
+        assert context.account_before.cash == context.account.cash == Decimal(8000)
+    if kind == "inventory":
+        assert context.positions[0].quantity == 11
+    if kind == "orders":
+        assert {order.order_id: order for order in context.orders}[venue.stop["id"]].status == "new"
+    assert all(method == "GET" for method, *_ in venue.calls)
+
+
+async def test_capture_torn_on_every_attempt_refuses_with_todays_message(alpaca_http, entry_request, caplog):
+    venue, broker = alpaca_http
+    skewed = _shift_timestamps(venue.take_profit, -timedelta(milliseconds=2))
+    venue.override = lambda method, path, query, body: (200, [skewed]) if path == "/v2/orders" else None
+    with (
+        caplog.at_level(logging.INFO),
+        pytest.raises(ValueError, match="Conflicting duplicate entry order evidence") as info,
+    ):
+        await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+    assert type(info.value) is ValueError
+    assert venue.take_profit["id"] not in str(info.value)
+    assert len(_open_list_reads(venue)) == 3
+    assert len(_records(caplog, "entry_capture_retried")) == 2
+
+
+async def test_single_capture_attempt_does_not_retry(alpaca_http, entry_request, caplog):
+    venue, broker = alpaca_http
+    broker.config.execution.entry_capture_attempts = 1
+    skewed = _shift_timestamps(venue.take_profit, -timedelta(milliseconds=2))
+    venue.override = lambda method, path, query, body: (200, [skewed]) if path == "/v2/orders" else None
+    with caplog.at_level(logging.INFO), pytest.raises(ValueError, match="Conflicting duplicate"):
+        await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+    assert len(_open_list_reads(venue)) == 1
+    assert not _records(caplog, "entry_capture_retried")
+
+
+async def test_non_tear_capture_errors_are_not_retried(alpaca_http, entry_request, caplog):
+    venue, broker = alpaca_http
+    venue.take_profit["qty"] = None
+    with caplog.at_level(logging.INFO), pytest.raises(ValueError):
+        await broker.entry_market_context(entry_request, entry_order_ids=(venue.entry["id"],))
+    assert len(_open_list_reads(venue)) == 1
+    assert not _records(caplog, "entry_capture_retried")

@@ -67,7 +67,8 @@ keys, frozen migrations, mathematical identities and explicit test examples inta
    `submitting`; never expire or replay a broker submission. Unknown outcomes halt
    new risk and recover by exact client ID, including after a 404. Alpaca admission
    requires fresh journaled account drawdown (an import torn by a fill is read again, GETs only, up to
-   `accounting.import_attempts` reads in all, and only the last read commits); every tier shares its cap. Final
+   `accounting.import_attempts` reads in all, and only the last read commits); every tier shares its cap. An entry capture torn by broker state moving (a sibling fill) is
+   captured again, GETs only, up to `execution.entry_capture_attempts` captures, and only a coherent capture admits. Final
    submission re-reads fresh account risk under the ledger lock, rechecks the lease after the wait and
    re-assesses capacity on that observation; a refresh since preflight is not refused (`risk_fingerprint` is the
    snapshot used, `preflight_risk_fingerprint` the preflight's). Rejected/unfilled
@@ -128,6 +129,8 @@ keys, frozen migrations, mathematical identities and explicit test examples inta
    Keep a notice for **every** confirmed trailing-stop change (operator preference,
    September 16). Frequent distinct ratchets are expected; correlate exact stop,
    outbox and Telegram request evidence before diagnosing duplicates.
+   A `replaced` order is immutable: the Alpaca adapter remembers it in-process (LRU-bounded,
+   `ALPACA_REPLACED_ORDER_MEMO_SIZE`), and live tails and nested parents are always read.
 4. **Reports:** CLI/Telegram positions share one broker snapshot. `/perf` separates
    reconciled account activities from tracked full-close statistics. Decimal cash,
    inventory, account binding and broker cost basis govern account totals; unknown,
