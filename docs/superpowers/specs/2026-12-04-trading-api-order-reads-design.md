@@ -121,7 +121,7 @@ auto-entry on 2026-12-03. Two defects, one cause:
     "Admission evidence unavailable (ValueError: …)".
   - The clock and asset reads stay before the loop, and the trade and quote reads after it. The context is built
     only from the attempt that passed every check.
-- **Lease.** The worst case is three captures plus 2 s of delay, well inside `entry_preflight_lease_seconds` (60).
+- **Lease.** The worst case is three captures plus 2 s of delay, bounded by `entry_evidence_max_age_seconds` (30 s), the binding limit (the first read starts it; retries only age it), with `entry_preflight_lease_seconds` (60) looser.
 
 ### Docs (bundled)
 

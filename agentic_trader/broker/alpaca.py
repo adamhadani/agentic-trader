@@ -536,13 +536,12 @@ class AlpacaBroker(BaseBroker):
                     if not self._same_entry_order(previous, observation) or (
                         previous.parent_order_id and parent and previous.parent_order_id != parent
                     ):
-                        conflict = observation.model_copy(update={"parent_order_id": parent})
                         logger.warning(
                             "Entry order evidence conflicts between reads",
                             extra={
                                 "event": "entry_order_evidence_conflict",
                                 "order_id": observation.order_id,
-                                "fields": self._entry_conflict_fields(previous, conflict),
+                                "fields": self._entry_conflict_fields(previous, observation),
                             },
                         )
                         raise _EntryCaptureTorn("Conflicting duplicate entry order evidence", "duplicate")
@@ -1482,7 +1481,11 @@ class AlpacaBroker(BaseBroker):
         return round(value, 2 if value >= 1 else 4)
 
     async def _current_order(self, order: Any) -> Any:
-        """Follow exact broker replacement links; verify ownership at every hop."""
+        """Follow exact broker replacement links; verify ownership at every hop.
+
+        Memo inputs must come from a ``nested=True`` read, a leg of a nested object or a nested
+        listing: a non-nested read cannot prove an order is a leaf.
+        """
         assert self.client
         seen: set[str] = set()
         identity_fields = ("symbol", "side", "type")
@@ -1511,7 +1514,11 @@ class AlpacaBroker(BaseBroker):
         raise ValueError("Broker replacement chain exceeds verification limit")
 
     def _remember_replaced(self, order: Any) -> None:
-        """Remember an immutable replaced leaf (no legs, known successor); ignore everything else."""
+        """Remember an immutable replaced leaf (no legs, known successor); ignore everything else.
+
+        The order must come from a ``nested=True`` read, a leg of a nested object or a nested
+        listing: a non-nested read cannot prove an order is a leaf.
+        """
         order_id = self._field(order, "id")
         if (
             not order_id
